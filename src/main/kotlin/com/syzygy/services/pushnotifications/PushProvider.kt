@@ -1,21 +1,24 @@
 package com.syzygy.services.pushnotifications
 
+import com.syzygy.services.internal.Json
+import com.syzygy.services.internal.warn
+import com.syzygyhub.foundation.contracts.logging.LoggerProtocol
+import com.syzygyhub.foundation.contracts.storage.StorageKey
+import com.syzygyhub.foundation.contracts.storage.StorageProvider
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+
 /**
- * A parsed push notification payload.
+ * A parsed push notification.
  *
- * ## Building a payload
- * Use [NotificationPayload.build] for a concise, named-parameter construction:
- * ```kotlin
- * val payload = NotificationPayload.build(title = "Hello", body = "World") {
- *     data("action", "open_screen")
- *     data("screen", "home")
- * }
- * ```
- *
- * @property title The notification title, or `null` when absent.
- * @property body The notification body text, or `null` when absent.
- * @property data Arbitrary key-value data attached to the notification.
- * @property rawPayload The original raw payload string for debugging.
+ * @property title The notification title, or `null`.
+ * @property body The notification text, or `null`.
+ * @property data Custom data; non-string values are kept as their JSON text.
+ * @property rawPayload The original JSON text when one was parsed.
  */
 data class NotificationPayload(
     val title: String? = null,
@@ -23,11 +26,11 @@ data class NotificationPayload(
     val data: Map<String, String> = emptyMap(),
     val rawPayload: String = "",
 ) {
-    /**
-     * Mutable builder for [NotificationPayload].
-     *
-     * Obtain via [NotificationPayload.build].
-     */
+    /** The first non-empty of `data.route`, `data.deeplink` and `data.url`. */
+    val route: String?
+        get() = listOf("route", "deeplink", "url").firstNotNullOfOrNull { data[it]?.takeIf(String::isNotEmpty) }
+
+    /** Mutable builder; obtain it with [NotificationPayload.build]. */
     class Builder(
         var title: String? = null,
         var body: String? = null,
@@ -35,12 +38,6 @@ data class NotificationPayload(
     ) {
         private val dataMap = mutableMapOf<String, String>()
 
-        /**
-         * Adds a key-value entry to [NotificationPayload.data].
-         *
-         * @param key The data key.
-         * @param value The data value.
-         */
         fun data(
             key: String,
             value: String,
@@ -49,234 +46,314 @@ data class NotificationPayload(
             return this
         }
 
-        /**
-         * Adds all entries from [map] to [NotificationPayload.data].
-         *
-         * @param map Entries to merge into the data map.
-         */
         fun dataAll(map: Map<String, String>): Builder {
             dataMap.putAll(map)
             return this
         }
 
-        /** Builds and returns the immutable [NotificationPayload]. */
-        fun build(): NotificationPayload =
-            NotificationPayload(
-                title = title,
-                body = body,
-                data = dataMap.toMap(),
-                rawPayload = rawPayload,
-            )
+        fun build(): NotificationPayload = NotificationPayload(title, body, dataMap.toMap(), rawPayload)
     }
 
     companion object {
-        /**
-         * Factory / DSL builder for [NotificationPayload].
-         *
-         * ## Usage
-         * ```kotlin
-         * val p = NotificationPayload.build(title = "Alert", body = "Server is down") {
-         *     data("severity", "critical")
-         *     data("server", "prod-1")
-         * }
-         * ```
-         *
-         * @param title Optional notification title.
-         * @param body Optional notification body text.
-         * @param rawPayload The original raw payload string (for debugging).
-         * @param block Optional DSL block for adding data entries and mutating other fields.
-         */
         fun build(
             title: String? = null,
             body: String? = null,
             rawPayload: String = "",
             block: Builder.() -> Unit = {},
-        ): NotificationPayload {
-            val builder = Builder(title = title, body = body, rawPayload = rawPayload)
-            builder.block()
-            return builder.build()
-        }
+        ): NotificationPayload = Builder(title, body, rawPayload).apply(block).build()
 
         /**
-         * Parses a flat JSON notification payload string into a [NotificationPayload].
-         *
-         * The expected format is a JSON object with optional `"title"`, `"body"`,
-         * and arbitrary data keys under a nested `"data"` object or at the top level.
-         *
-         * ```json
-         * {"title":"Hello","body":"World","action":"open","screen":"home"}
-         * ```
-         *
-         * ## Real FCM integration
-         * In a production Android app, FCM delivers notifications via
-         * `FirebaseMessagingService.onMessageReceived(RemoteMessage)`.  To integrate:
-         *
-         * 1. Add the `com.google.firebase:firebase-messaging` dependency to your app module.
-         * 2. Declare a service extending `FirebaseMessagingService` in `AndroidManifest.xml`.
-         * 3. In `onNewToken(token: String)`, call [PushProvider.registerToken] with the
-         *    new FCM registration token so it can be sent to your back-end.
-         * 4. In `onMessageReceived(message: RemoteMessage)`, construct a JSON string from
-         *    `message.notification` and `message.data`, then call
-         *    [PushProvider.handlePayload] to obtain a structured [NotificationPayload].
-         * 5. Use the [NotificationPayload] to create an `android.app.Notification` via
-         *    `NotificationCompat.Builder` and post it with `NotificationManagerCompat`.
-         *
-         * This module does **not** depend on `firebase-messaging` directly to remain a
-         * pure JVM library testable without Android instrumentation.  The FCM dependency
-         * belongs in the app module that consumes this library.
-         *
-         * @param json A flat JSON string, e.g. from FCM's `RemoteMessage.data` map
-         *   serialised to JSON.
+         * Parses an APNs (`aps.alert`), FCM (`notification` and `data`) or flat map.
+         * Malformed input gives an empty or partial payload, never an exception.
          */
-        fun fromJson(json: String): NotificationPayload {
-            val pattern = Regex(""""([^"]+)"\s*:\s*"([^"]*)"""")
-            val pairs = pattern.findAll(json).associate { it.groupValues[1] to it.groupValues[2] }
+        fun parse(raw: Map<String, Any?>): NotificationPayload =
+            try {
+                parseMap(raw)
+            } catch (_: Exception) {
+                NotificationPayload()
+            } catch (_: StackOverflowError) {
+                NotificationPayload()
+            }
+
+        /** Parses a JSON object; anything else gives an empty payload. */
+        fun fromJson(json: String): NotificationPayload =
+            parse(Json.parseObject(json) ?: emptyMap()).copy(rawPayload = json)
+
+        private fun parseMap(raw: Map<String, Any?>): NotificationPayload {
+            val aps = raw["aps"] as? Map<*, *>
+            if (aps != null) {
+                val alert = aps["alert"]
+                val fields = alert as? Map<*, *>
+                return NotificationPayload(
+                    title = text(fields?.get("title")),
+                    body = if (fields != null) text(fields["body"]) else alert as? String,
+                    data = strings(raw.filterKeys { it != "aps" }),
+                )
+            }
+            val notification = raw["notification"] as? Map<*, *>
+            val data = raw["data"] as? Map<*, *>
+            if (notification != null || data != null) {
+                return NotificationPayload(
+                    title = text(notification?.get("title")),
+                    body = text(notification?.get("body")),
+                    data = data?.let(::strings) ?: emptyMap(),
+                )
+            }
             return NotificationPayload(
-                title = pairs["title"],
-                body = pairs["body"],
-                data = pairs.filterKeys { it != "title" && it != "body" },
-                rawPayload = json,
+                title = text(raw["title"]),
+                body = text(raw["body"]),
+                data = strings(raw.filterKeys { it != "title" && it != "body" }),
             )
         }
+
+        private fun text(value: Any?): String? = value?.let(Json::textOf)
+
+        private fun strings(map: Map<*, *>): Map<String, String> =
+            map.entries.associate { (k, v) -> k.toString() to Json.textOf(v) }
     }
 }
 
+/** The app's connection to its push service (FCM or any other). */
+interface PushAdapter {
+    /** Asks for notification permission; `true` when granted. */
+    suspend fun requestPermission(): Boolean
+
+    /** The current device token, or `null` if none is available yet. */
+    suspend fun fetchToken(): String? = null
+
+    /** Called by [PushProvider.unregister] to drop the token at the push service. */
+    fun unregister() {}
+}
+
+/** Returned when a listener is added; call [unsubscribe] to remove it. */
+fun interface PushSubscription {
+    fun unsubscribe()
+}
+
 /**
- * Contract for push-notification device registration and payload handling.
- *
- * Platform-level delivery via Firebase Cloud Messaging (FCM) requires an
- * Android `Context`; this interface decouples that concern so that higher-level
- * code can work with a testable abstraction.
- *
- * ## Real FCM integration steps
- *
- * ### 1. Add the dependency
- * In your **app** module's `build.gradle.kts` (not this library, which is
- * intentionally pure-JVM):
- * ```kotlin
- * implementation("com.google.firebase:firebase-messaging:23.x.x")
- * ```
- *
- * ### 2. Declare the service in AndroidManifest.xml
- * ```xml
- * <service
- *     android:name=".MyFirebaseMessagingService"
- *     android:exported="false">
- *   <intent-filter>
- *     <action android:name="com.google.firebase.MESSAGING_EVENT" />
- *   </intent-filter>
- * </service>
- * ```
- *
- * ### 3. Implement FirebaseMessagingService
- * ```kotlin
- * class MyFirebaseMessagingService : FirebaseMessagingService() {
- *     override fun onNewToken(token: String) {
- *         pushProvider.registerToken(token)
- *         // Optionally upload the token to your backend here.
- *     }
- *
- *     override fun onMessageReceived(message: RemoteMessage) {
- *         val json = buildString {
- *             append("{")
- *             message.notification?.let {
- *                 append(""""title":"${it.title}","body":"${it.body}",""")
- *             }
- *             message.data.entries.joinTo(this) { (k, v) -> """"$k":"$v"""" }
- *             append("}")
- *         }
- *         val payload = pushProvider.handlePayload(json)
- *         // Show a notification using NotificationCompat.Builder.
- *     }
- * }
- * ```
- *
- * ### 4. Request the POST_NOTIFICATIONS permission (Android 13+)
- * ```kotlin
- * ActivityCompat.requestPermissions(
- *     activity,
- *     arrayOf(Manifest.permission.POST_NOTIFICATIONS),
- *     REQUEST_CODE,
- * )
- * ```
- *
- * ### 5. Retrieve the initial FCM token on first launch
- * ```kotlin
- * FirebaseMessaging.getInstance().token.addOnCompleteListener { task ->
- *     if (task.isSuccessful) pushProvider.registerToken(task.result)
- * }
- * ```
+ * Vendor-independent push notifications. The app delivers tokens and messages
+ * from its push service; see the README for the FCM hookup.
  */
 interface PushProvider {
-    /**
-     * The current device push token, or `null` when the device has not yet
-     * been registered.
-     */
+    /** The current device token, or `null`. */
     val deviceToken: String?
 
-    /**
-     * Registers [token] as the current device push token.
-     *
-     * Call this after receiving a new token from the platform SDK (e.g. FCM's
-     * `onNewToken` callback).
-     */
+    /** Asks for permission through the adapter and registers its token when granted. */
+    suspend fun requestPermission(): Boolean
+
+    /** Records a new device token and tells the token listeners. */
     fun registerToken(token: String)
 
-    /**
-     * Clears the current device push token, effectively unregistering the
-     * device from receiving push notifications.
-     */
-    fun unregisterToken()
+    /** Forgets the token; token listeners receive `null`. */
+    fun unregister()
 
-    /**
-     * Handles an incoming raw notification [payload] string.
-     *
-     * Parses the payload and returns a structured [NotificationPayload].
-     * Implementations may additionally forward the payload to a delegate or
-     * dispatch an in-app event.
-     */
-    fun handlePayload(payload: String): NotificationPayload
+    fun addTokenListener(listener: (String?) -> Unit): PushSubscription
+
+    fun addReceivedListener(listener: (NotificationPayload) -> Unit): PushSubscription
+
+    /** A tap that happened before any tap listener existed is delivered to the first one. */
+    fun addTapListener(listener: (NotificationPayload) -> Unit): PushSubscription
+
+    /** Parses a received message and delivers it to the received listeners. */
+    fun handleNotification(raw: Map<String, Any?>): NotificationPayload
+
+    /** [handleNotification] for a JSON object string. */
+    fun handleNotification(json: String): NotificationPayload
+
+    /** Parses a tapped notification and delivers it to the tap listeners. */
+    fun handleNotificationTap(raw: Map<String, Any?>): NotificationPayload
+
+    /** [handleNotificationTap] for a JSON object string. */
+    fun handleNotificationTap(json: String): NotificationPayload
 }
 
 /**
- * Stub [PushProvider] suitable for tests and environments without a real FCM
- * connection.
+ * The [PushProvider] implementation.
  *
- * Payload parsing is simplified: keys and values are extracted from a
- * comma-separated `key=value` string (e.g. `"title=Hello,body=World"`). Real
- * implementations would parse the JSON delivered by FCM.
+ * With [storage] the device token survives a restart: it is loaded in the
+ * background (await [restore]), and [registerToken] or [unregister] called before
+ * that win. Restoring does not call the token listeners.
+ *
+ * @param adapter The app's push service; without one [requestPermission] is `false`.
+ * @param storage Persists the token when set.
+ * @param logger Receives storage failures.
  */
-class StubPushProvider : PushProvider {
-    private var _deviceToken: String? = null
+class DefaultPushProvider(
+    private val adapter: PushAdapter? = null,
+    private val storage: StorageProvider? = null,
+    private val logger: LoggerProtocol? = null,
+) : PushProvider {
+    private class Listeners<T> {
+        private val entries = LinkedHashMap<Any, (T) -> Unit>()
 
-    /** The currently registered device push token. */
-    override val deviceToken: String? get() = _deviceToken
+        val isEmpty: Boolean get() = entries.isEmpty()
 
-    /** Stores [token] as the active push token. */
-    override fun registerToken(token: String) {
-        _deviceToken = token
+        fun add(
+            key: Any,
+            listener: (T) -> Unit,
+        ) {
+            entries[key] = listener
+        }
+
+        fun remove(key: Any) {
+            entries.remove(key)
+        }
+
+        fun snapshot(): List<(T) -> Unit> = entries.values.toList()
     }
 
-    /** Clears the active push token. */
-    override fun unregisterToken() {
-        _deviceToken = null
+    private val lock = Any()
+    private val tokenListeners = Listeners<String?>()
+    private val receivedListeners = Listeners<NotificationPayload>()
+    private val tapListeners = Listeners<NotificationPayload>()
+    private var pendingTap: NotificationPayload? = null
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    // Both guarded by lock.
+    private var tokenChanged = false
+    private var lastWrite: Job? = null
+
+    @Volatile
+    override var deviceToken: String? = null
+        private set
+
+    private val restoring: Job? =
+        storage?.let { store ->
+            scope.launch {
+                try {
+                    val stored = store.get(TOKEN_KEY)
+                    synchronized(lock) { if (!tokenChanged) deviceToken = stored }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    warn(logger, "Could not load the push token (${e.javaClass.simpleName})")
+                }
+            }
+        }
+
+    /** Waits until the stored token has been loaded. Safe to call repeatedly. */
+    suspend fun restore() {
+        restoring?.join()
     }
 
-    /**
-     * Parses a simplified comma-separated `key=value` [payload] into a
-     * [NotificationPayload].
-     */
-    override fun handlePayload(payload: String): NotificationPayload {
-        val pairs =
-            payload.split(",").mapNotNull { entry ->
-                val idx = entry.indexOf('=')
-                if (idx < 0) null else entry.substring(0, idx).trim() to entry.substring(idx + 1).trim()
-            }.toMap()
-        return NotificationPayload(
-            title = pairs["title"],
-            body = pairs["body"],
-            data = pairs.filterKeys { it != "title" && it != "body" },
-            rawPayload = payload,
+    /** Waits until every storage write requested so far has finished. */
+    suspend fun awaitPendingWrites() {
+        synchronized(lock) { lastWrite }?.join()
+    }
+
+    override suspend fun requestPermission(): Boolean {
+        val push = adapter ?: return false
+        if (!push.requestPermission()) return false
+        push.fetchToken()?.let(::registerToken)
+        return true
+    }
+
+    override fun registerToken(token: String) = setToken(token)
+
+    override fun unregister() {
+        adapter?.unregister()
+        setToken(null)
+    }
+
+    private fun setToken(token: String?) {
+        val listeners =
+            synchronized(lock) {
+                val unchanged = deviceToken == token
+                tokenChanged = true
+                deviceToken = token
+                // Written even when unchanged: the stored token may not be loaded yet.
+                persist(token)
+                if (unchanged) return
+                tokenListeners.snapshot()
+            }
+        listeners.forEach { deliver(it, token) }
+    }
+
+    // Called with lock held, so writes are queued in call order.
+    private fun persist(token: String?) {
+        val store = storage ?: return
+        val previous = lastWrite
+        lastWrite =
+            scope.launch {
+                previous?.join()
+                try {
+                    if (token != null) store.set(token, TOKEN_KEY) else store.remove(TOKEN_KEY)
+                } catch (e: Exception) {
+                    warn(logger, "Could not update the push token (${e.javaClass.simpleName})")
+                }
+            }
+    }
+
+    override fun addTokenListener(listener: (String?) -> Unit): PushSubscription = subscribe(tokenListeners, listener)
+
+    override fun addReceivedListener(listener: (NotificationPayload) -> Unit): PushSubscription =
+        subscribe(
+            receivedListeners,
+            listener
         )
+
+    override fun addTapListener(listener: (NotificationPayload) -> Unit): PushSubscription {
+        val subscription: PushSubscription
+        val tap: NotificationPayload?
+        synchronized(lock) {
+            subscription = subscribe(tapListeners, listener)
+            tap = pendingTap
+            pendingTap = null
+        }
+        tap?.let { deliver(listener, it) }
+        return subscription
+    }
+
+    override fun handleNotification(raw: Map<String, Any?>): NotificationPayload =
+        received(
+            NotificationPayload.parse(raw)
+        )
+
+    override fun handleNotification(json: String): NotificationPayload = received(NotificationPayload.fromJson(json))
+
+    override fun handleNotificationTap(raw: Map<String, Any?>): NotificationPayload =
+        tapped(
+            NotificationPayload.parse(raw)
+        )
+
+    override fun handleNotificationTap(json: String): NotificationPayload = tapped(NotificationPayload.fromJson(json))
+
+    private fun received(payload: NotificationPayload): NotificationPayload {
+        synchronized(lock) { receivedListeners.snapshot() }.forEach { deliver(it, payload) }
+        return payload
+    }
+
+    private fun tapped(payload: NotificationPayload): NotificationPayload {
+        val listeners =
+            synchronized(lock) {
+                if (tapListeners.isEmpty) pendingTap = payload
+                tapListeners.snapshot()
+            }
+        listeners.forEach { deliver(it, payload) }
+        return payload
+    }
+
+    private fun <T> subscribe(
+        listeners: Listeners<T>,
+        listener: (T) -> Unit,
+    ): PushSubscription {
+        val key = Any()
+        synchronized(lock) { listeners.add(key, listener) }
+        return PushSubscription { synchronized(lock) { listeners.remove(key) } }
+    }
+
+    companion object {
+        /** The storage identifier of the persisted device token. */
+        const val TOKEN_STORAGE_IDENTIFIER = "com.syzygy.push.deviceToken"
+        private val TOKEN_KEY = StorageKey.string(TOKEN_STORAGE_IDENTIFIER)
+    }
+
+    // One failing listener must not stop the others.
+    private fun <T> deliver(
+        listener: (T) -> Unit,
+        value: T,
+    ) {
+        runCatching { listener(value) }
     }
 }

@@ -1,29 +1,30 @@
 package com.syzygy.services
 
-import com.syzygy.services.analytics.ConsoleAnalyticsProvider
+import com.syzygy.services.testing.ConsoleAnalyticsProvider
 import com.syzygy.services.auth.JWTAuthProvider
-import com.syzygy.services.crashreporting.ConsoleCrashReporter
+import com.syzygy.services.testing.ConsoleCrashReporter
 import com.syzygy.services.crashreporting.CrashReporter
 import com.syzygy.services.deviceservices.DeviceProvider
 import com.syzygy.services.filemanagement.FileProvider
 import com.syzygy.services.filemanagement.JavaFileProvider
 import com.syzygy.services.networking.OkHttpNetworkClient
-import com.syzygy.services.persistence.EncryptedStorageProvider
+import com.syzygy.services.persistence.SecureStorageProvider
 import com.syzygy.services.persistence.SharedPreferencesStorageProvider
 import com.syzygy.services.pushnotifications.PushProvider
-import com.syzygy.services.pushnotifications.StubPushProvider
+import com.syzygy.services.testing.StubPushProvider
 import com.syzygy.services.remoteconfig.NetworkRemoteConfigProvider
 import com.syzygy.services.remoteconfig.RemoteConfigProvider
 import com.syzygy.services.websocket.OkHttpWebSocketProvider
-import com.syzygy.services.websocket.WebSocketProvider
 import com.syzygyhub.foundation.contracts.analytics.AnalyticsEvent
 import com.syzygyhub.foundation.contracts.analytics.AnalyticsProvider
 import com.syzygyhub.foundation.contracts.auth.AuthProvider
 import com.syzygyhub.foundation.contracts.auth.AuthState
 import com.syzygyhub.foundation.contracts.auth.AuthToken
 import com.syzygyhub.foundation.contracts.network.NetworkClientProtocol
-import com.syzygyhub.foundation.contracts.storage.StorageKey
+import com.syzygy.services.testing.InMemoryStorageProvider
 import com.syzygyhub.foundation.contracts.storage.StorageProvider
+import com.syzygyhub.foundation.contracts.websocket.WebSocketMessage
+import com.syzygyhub.foundation.contracts.websocket.WebSocketProvider
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.test.Test
@@ -64,37 +65,11 @@ class ContractComplianceTest {
     // ------------------------------------------------------------------
 
     @Test
-    fun `SharedPreferencesStorageProvider implements StorageProvider`() {
-        val provider = SharedPreferencesStorageProvider()
-        assertIs<StorageProvider>(provider)
-    }
-
-    @Test
-    fun `EncryptedStorageProvider implements StorageProvider`() {
-        val provider = EncryptedStorageProvider()
-        assertIs<StorageProvider>(provider)
-    }
-
-    @Test
-    fun `SharedPreferencesStorageProvider get returns expected type`() {
-        val provider = SharedPreferencesStorageProvider()
-        val key = StorageKey<String>("test.key")
-        // Returns null when key is absent — null is a valid result for an absent key
-        val result: String? = provider.get(key) { it }
-        // The result may be null or a String — both are valid; the important thing
-        // is that the method compiles and runs without throwing.
-        // (result is typed as String? so no is-check needed — null-check is sufficient)
-        assertTrue(result == null || result.isNotEmpty() || result.isEmpty())
-    }
-
-    @Test
-    fun `EncryptedStorageProvider set and get round-trips correctly`() {
-        val provider = EncryptedStorageProvider()
-        val key = StorageKey<String>("enc.key")
-        provider.set("secret", key) { it }
-        val retrieved = provider.get(key) { it }
-        assertNotNull(retrieved)
-        assertTrue(retrieved == "secret")
+    fun `storage providers implement StorageProvider`() {
+        val preferences = com.syzygy.services.support.FakeSharedPreferences()
+        assertIs<StorageProvider>(SharedPreferencesStorageProvider { preferences })
+        assertIs<StorageProvider>(SecureStorageProvider({ preferences }, { error("unused") }))
+        assertIs<StorageProvider>(InMemoryStorageProvider())
     }
 
     // ------------------------------------------------------------------
@@ -103,25 +78,15 @@ class ContractComplianceTest {
 
     @Test
     fun `JWTAuthProvider implements AuthProvider`() {
-        val provider = JWTAuthProvider()
+        val provider = JWTAuthProvider(InMemoryStorageProvider())
         assertIs<AuthProvider>(provider)
-    }
-
-    @Test
-    fun `JWTAuthProvider state is a StateFlow`() {
-        val provider = JWTAuthProvider()
         assertIs<StateFlow<AuthState>>(provider.state)
-    }
-
-    @Test
-    fun `JWTAuthProvider initial state is Unauthenticated`() {
-        val provider = JWTAuthProvider()
         assertIs<AuthState.Unauthenticated>(provider.state.value)
     }
 
     @Test
     fun `JWTAuthProvider authenticate returns Authenticated state`() {
-        val provider = JWTAuthProvider()
+        val provider = JWTAuthProvider(InMemoryStorageProvider())
         provider.authenticate(AuthToken("access-tok"))
         assertIs<AuthState.Authenticated>(provider.state.value)
     }
@@ -160,9 +125,9 @@ class ContractComplianceTest {
     }
 
     @Test
-    fun `StubPushProvider handlePayload returns NotificationPayload`() {
+    fun `StubPushProvider handleNotification returns NotificationPayload`() {
         val provider = StubPushProvider()
-        val payload = provider.handlePayload("title=Hello,body=World")
+        val payload = provider.handleNotification(mapOf("title" to "Hello", "body" to "World"))
         assertNotNull(payload)
         assertTrue(payload.title == "Hello")
         assertTrue(payload.body == "World")
@@ -173,21 +138,10 @@ class ContractComplianceTest {
     // ------------------------------------------------------------------
 
     @Test
-    fun `BuildDeviceProvider implements DeviceProvider`() {
-        val provider = com.syzygy.services.deviceservices.BuildDeviceProvider()
+    fun `AndroidDeviceProvider implements DeviceProvider`() {
+        val preferences = com.syzygy.services.support.FakeSharedPreferences()
+        val provider = com.syzygy.services.deviceservices.AndroidDeviceProvider({ preferences }, { "1.0" })
         assertIs<DeviceProvider>(provider)
-    }
-
-    @Test
-    fun `BuildDeviceProvider platform returns non-blank string`() {
-        val provider = com.syzygy.services.deviceservices.BuildDeviceProvider()
-        assertTrue(provider.platform.isNotBlank())
-    }
-
-    @Test
-    fun `BuildDeviceProvider deviceId returns non-blank string`() {
-        val provider = com.syzygy.services.deviceservices.BuildDeviceProvider()
-        assertTrue(provider.deviceId.isNotBlank())
     }
 
     // ------------------------------------------------------------------
@@ -271,12 +225,6 @@ class ContractComplianceTest {
     @Test
     fun `OkHttpWebSocketProvider messages is a Flow`() {
         val provider = OkHttpWebSocketProvider()
-        assertIs<Flow<String>>(provider.messages)
-    }
-
-    @Test
-    fun `OkHttpWebSocketProvider binaryMessages is a Flow`() {
-        val provider = OkHttpWebSocketProvider()
-        assertIs<Flow<ByteArray>>(provider.binaryMessages)
+        assertIs<Flow<WebSocketMessage>>(provider.messages)
     }
 }

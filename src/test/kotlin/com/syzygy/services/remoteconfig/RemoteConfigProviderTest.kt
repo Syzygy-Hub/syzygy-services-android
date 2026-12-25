@@ -36,25 +36,88 @@ class RemoteConfigProviderTest {
     }
 
     @Test
-    fun `getInt parses integer string`() {
-        val provider = NetworkRemoteConfigProvider()
-        provider.setValue("timeout", "30")
-        assertEquals(30, provider.getInt("timeout"))
-    }
+    fun `typed getters read JSON types without converting strings`() =
+        runTest {
+            val server = okhttp3.mockwebserver.MockWebServer()
+            server.start()
+            server.enqueue(
+                okhttp3.mockwebserver.MockResponse()
+                    .setBody("""{"n":5,"d":1.5,"b":true,"s":"5","t":"true","o":{"a":1},"l":[1],"w":4.0,"big":3000000000}"""),
+            )
+            val provider =
+                NetworkRemoteConfigProvider(
+                    com.syzygy.services.networking.OkHttpNetworkClient(),
+                    server.url("/config").toString(),
+                )
+            provider.fetch()
+            assertEquals(5, provider.getInt("n", -1))
+            assertEquals(1.5, provider.getDouble("d"))
+            assertEquals(5.0, provider.getDouble("n"))
+            assertEquals(true, provider.getBoolean("b"))
+            assertEquals(4, provider.getInt("w", -1))
+            assertEquals(-1, provider.getInt("s", -1))
+            assertEquals(-1, provider.getInt("d", -1))
+            assertEquals(-1, provider.getInt("big", -1))
+            assertEquals(false, provider.getBoolean("t"))
+            assertEquals("def", provider.getString("n", "def"))
+            listOf("o", "l").forEach {
+                assertEquals(-1, provider.getInt(it, -1))
+                assertEquals("def", provider.getString(it, "def"))
+            }
+            server.shutdown()
+        }
 
     @Test
-    fun `getBoolean parses boolean string`() {
-        val provider = NetworkRemoteConfigProvider()
-        provider.setValue("flag", "true")
-        assertTrue(provider.getBoolean("flag"))
-    }
+    fun `a successful fetch leaves exactly defaults plus the latest response`() =
+        runTest {
+            val server = okhttp3.mockwebserver.MockWebServer()
+            server.start()
+            val response = okhttp3.mockwebserver.MockResponse()
+            server.enqueue(response.clone().setBody("""{"a":1,"b":2,"c":3}"""))
+            server.enqueue(response.clone().setBody("""{"b":20,"c":null}"""))
+            val provider =
+                NetworkRemoteConfigProvider(
+                    com.syzygy.services.networking.OkHttpNetworkClient(),
+                    server.url("/config").toString(),
+                    defaults = mapOf("a" to -1, "c" to -3),
+                    cacheTtlSeconds = 0,
+                )
+            provider.setValue("local", 9)
+            provider.fetch()
+            assertEquals(listOf(1, 2, 3, 0), listOf("a", "b", "c", "local").map { provider.getInt(it) })
+            provider.fetch()
+            assertEquals(listOf(-1, 20, -3), listOf("a", "b", "c").map { provider.getInt(it) })
+            server.shutdown()
+        }
 
     @Test
-    fun `getDouble parses double string`() {
-        val provider = NetworkRemoteConfigProvider()
-        provider.setValue("rate", "1.5")
-        assertEquals(1.5, provider.getDouble("rate"))
-    }
+    fun `a failed or non-object fetch keeps values and lastFetchTime`() =
+        runTest {
+            val server = okhttp3.mockwebserver.MockWebServer()
+            server.start()
+            val response = okhttp3.mockwebserver.MockResponse()
+            server.enqueue(response.clone().setBody("""{"k":"v"}"""))
+            server.enqueue(response.clone().setBody("""["k"]"""))
+            server.enqueue(response.clone().setBody("<html>"))
+            server.enqueue(response.clone().setResponseCode(500).setBody("""{"k":"bad"}"""))
+            var now = 1_000L
+            val provider =
+                NetworkRemoteConfigProvider(
+                    com.syzygy.services.networking.OkHttpNetworkClient(maxRetries = 0),
+                    server.url("/config").toString(),
+                    cacheTtlSeconds = 0,
+                    clock = { now },
+                )
+            provider.fetch()
+            repeat(3) {
+                now += 5_000
+                provider.fetch()
+            }
+            assertEquals(4, server.requestCount)
+            assertEquals("v", provider.getString("k"))
+            assertEquals(1_000L, provider.lastFetchTime?.millisecondsSinceEpoch)
+            server.shutdown()
+        }
 
     @Test
     fun `defaults map is used as initial values`() {
@@ -84,7 +147,7 @@ class RemoteConfigProviderTest {
             server.enqueue(
                 okhttp3.mockwebserver.MockResponse()
                     .setResponseCode(200)
-                    .setBody("""{"theme":"dark","max_retries":"5"}"""),
+                    .setBody("""{"theme":"dark","max_retries":5}"""),
             )
             val client = com.syzygy.services.networking.OkHttpNetworkClient(maxRetries = 1)
             val provider =

@@ -1,11 +1,14 @@
 package com.syzygy.services.remoteconfig
 
+import com.syzygy.services.internal.Json
+import com.syzygy.services.internal.RedactionPolicy
 import com.syzygyhub.foundation.contracts.logging.LoggerProtocol
 import com.syzygyhub.foundation.contracts.network.NetworkClientProtocol
 import com.syzygyhub.foundation.contracts.network.NetworkMethod
 import com.syzygyhub.foundation.contracts.network.NetworkRequest
+import com.syzygyhub.foundation.errors.SyzygyError
 import com.syzygyhub.foundation.primitives.time.SyzygyTimestamp
-import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CancellationException
 
 /**
  * Contract for fetching and reading remote configuration values.
@@ -25,37 +28,25 @@ interface RemoteConfigProvider {
      */
     suspend fun fetch()
 
-    /**
-     * Returns the [String] value for [key], or [default] when the key is
-     * absent or the stored value cannot be cast to [String].
-     */
+    /** The string at [key], or [default] when absent or not a JSON string. */
     fun getString(
         key: String,
         default: String = "",
     ): String
 
-    /**
-     * Returns the [Int] value for [key], or [default] when the key is absent
-     * or cannot be interpreted as an [Int].
-     */
+    /** The whole number at [key], or [default]. Strings are not converted. */
     fun getInt(
         key: String,
         default: Int = 0,
     ): Int
 
-    /**
-     * Returns the [Boolean] value for [key], or [default] when the key is
-     * absent or cannot be interpreted as a [Boolean].
-     */
+    /** The boolean at [key], or [default]. Strings and numbers are not converted. */
     fun getBoolean(
         key: String,
         default: Boolean = false,
     ): Boolean
 
-    /**
-     * Returns the [Double] value for [key], or [default] when the key is
-     * absent or cannot be interpreted as a [Double].
-     */
+    /** The number at [key], or [default]. Strings are not converted. */
     fun getDouble(
         key: String,
         default: Double = 0.0,
@@ -66,9 +57,9 @@ interface RemoteConfigProvider {
  * [RemoteConfigProvider] that fetches configuration from a remote JSON
  * endpoint via [networkClient] and falls back to [defaults] on any failure.
  *
- * The remote endpoint is expected to return a flat JSON object whose keys map
- * to string values (e.g. `{"feature_flag":"true","timeout_seconds":"30"}`).
- * Type-coercion from strings is handled by each typed getter.
+ * The endpoint returns a JSON object (e.g. `{"feature_flag":true,"timeout_seconds":30}`).
+ * Typed getters read the JSON type as it is; nested objects and arrays are ignored
+ * by them.
  *
  * ### Cache TTL
  * [cacheTtlSeconds] controls how long a successful fetch result is considered
@@ -92,12 +83,14 @@ interface RemoteConfigProvider {
 class NetworkRemoteConfigProvider(
     private val networkClient: NetworkClientProtocol? = null,
     private val configUrl: String = "",
-    private val defaults: Map<String, String> = emptyMap(),
+    private val defaults: Map<String, Any> = emptyMap(),
     val cacheTtlSeconds: Long = 3600L,
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val logger: LoggerProtocol? = null,
 ) : RemoteConfigProvider {
-    private val store = ConcurrentHashMap<String, String>(defaults)
+    // Replaced as a whole, so readers never see half of a fetch.
+    @Volatile
+    private var store: Map<String, Any> = defaults.toMap()
 
     /** Timestamp of the most recent successful remote fetch. */
     override var lastFetchTime: SyzygyTimestamp? = null
@@ -123,83 +116,66 @@ class NetworkRemoteConfigProvider(
             if (elapsedSeconds < cacheTtlSeconds) return
         }
 
-        val previousFetchTime = lastFetchTime
-        runCatching {
-            val response =
-                networkClient!!.execute(
-                    NetworkRequest(
-                        url = configUrl,
-                        method = NetworkMethod.GET,
-                    ),
-                )
-            if (response.isSuccess) {
-                parseJsonFlat(response.data.decodeToString()).forEach { (k, v) -> store[k] = v }
-                lastFetchTime = SyzygyTimestamp(clock())
-                if (previousFetchTime == null) {
-                    logger?.info("RemoteConfigProvider: fetch recovered — config loaded from $configUrl")
-                }
-            } else {
+        val safeUrl = RedactionPolicy.redactUrl(configUrl)
+        try {
+            val response = networkClient.execute(NetworkRequest(url = configUrl, method = NetworkMethod.GET))
+            val values = if (response.isSuccess) Json.parseObject(response.data.decodeToString()) else null
+            if (values == null) {
                 logger?.warning(
-                    "RemoteConfigProvider: fetch failed — HTTP ${response.statusCode} from $configUrl",
-                    mapOf("status_code" to response.statusCode.toString(), "url" to configUrl),
+                    "RemoteConfigProvider: fetch failed — HTTP ${response.statusCode} without a JSON object",
+                    mapOf("status_code" to response.statusCode.toString(), "url" to safeUrl),
                 )
+                return
             }
-        }.onFailure { cause ->
+            // Exactly the defaults plus this response; JSON null leaves the default.
+            val fetched = buildMap { values.forEach { (k, v) -> if (v != null) put(k, v) } }
+            synchronized(this) { store = defaults + fetched }
+            val first = lastFetchTime == null
+            lastFetchTime = SyzygyTimestamp(clock())
+            if (first) logger?.info("RemoteConfigProvider: config loaded from $safeUrl")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val reason = (e as? SyzygyError)?.message ?: e.javaClass.simpleName
             logger?.warning(
-                "RemoteConfigProvider: fetch failed — ${cause.message}",
-                mapOf("url" to configUrl, "reason" to (cause.message ?: "unknown")),
+                "RemoteConfigProvider: fetch failed — $reason",
+                mapOf("url" to safeUrl, "reason" to reason),
             )
         }
     }
 
-    /** Returns the stored [String] value for [key], or [default]. */
     override fun getString(
         key: String,
         default: String,
-    ): String = store[key] ?: default
+    ): String = store[key] as? String ?: default
 
-    /** Returns the stored value for [key] coerced to [Int], or [default]. */
     override fun getInt(
         key: String,
         default: Int,
-    ): Int = store[key]?.toIntOrNull() ?: default
+    ): Int {
+        val number = (store[key] as? Number)?.toDouble() ?: return default
+        val whole = number % 1.0 == 0.0 && number >= Int.MIN_VALUE && number <= Int.MAX_VALUE
+        return if (whole) number.toInt() else default
+    }
 
-    /** Returns the stored value for [key] coerced to [Boolean], or [default]. */
     override fun getBoolean(
         key: String,
         default: Boolean,
-    ): Boolean = store[key]?.toBooleanStrictOrNull() ?: store[key]?.let { it == "1" } ?: default
+    ): Boolean = store[key] as? Boolean ?: default
 
-    /** Returns the stored value for [key] coerced to [Double], or [default]. */
     override fun getDouble(
         key: String,
         default: Double,
-    ): Double = store[key]?.toDoubleOrNull() ?: default
+    ): Double = (store[key] as? Number)?.toDouble() ?: default
 
     /**
-     * Sets a value directly — useful for tests or in-process overrides.
-     *
-     * @param key The configuration key.
-     * @param value The string representation of the value.
+     * Sets a value directly — useful for tests or in-process overrides. The next
+     * successful fetch discards it.
      */
     fun setValue(
         key: String,
-        value: String,
+        value: Any,
     ) {
-        store[key] = value
-    }
-
-    // ------------------------------------------------------------------
-    // Minimal JSON flat-object parser (avoids adding a JSON library)
-    // ------------------------------------------------------------------
-
-    /** Parses a flat `{"key":"value",...}` JSON string into a [Map]. */
-    private fun parseJsonFlat(json: String): Map<String, String> {
-        val result = mutableMapOf<String, String>()
-        val pattern = Regex(""""([^"]+)"\s*:\s*"([^"]*)"""")
-        pattern.findAll(json).forEach { match ->
-            result[match.groupValues[1]] = match.groupValues[2]
-        }
-        return result
+        synchronized(this) { store = store + (key to value) }
     }
 }

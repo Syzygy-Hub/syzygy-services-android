@@ -1,415 +1,378 @@
 package com.syzygy.services.websocket
 
 import com.syzygy.services.networking.TestBackoffClock
+import com.syzygyhub.foundation.contracts.websocket.WebSocketConnectionState
+import com.syzygyhub.foundation.contracts.websocket.WebSocketError
+import com.syzygyhub.foundation.contracts.websocket.WebSocketMessage
+import com.syzygyhub.foundation.errors.SyzygyErrorCode
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
+import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
 import okio.ByteString
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.test.AfterTest
+import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
-import kotlin.test.assertTrue
+import kotlin.test.assertNull
+
+/** The server end of each socket, in the order they opened. Echoes frames. */
+private class ServerSide : WebSocketListener() {
+    val sockets = LinkedBlockingQueue<WebSocket>()
+    val opened = AtomicInteger()
+
+    override fun onOpen(
+        webSocket: WebSocket,
+        response: Response,
+    ) {
+        opened.incrementAndGet()
+        sockets.add(webSocket)
+    }
+
+    override fun onMessage(
+        webSocket: WebSocket,
+        text: String,
+    ) {
+        webSocket.send(text)
+    }
+
+    override fun onMessage(
+        webSocket: WebSocket,
+        bytes: ByteString,
+    ) {
+        webSocket.send(bytes)
+    }
+
+    override fun onClosing(
+        webSocket: WebSocket,
+        code: Int,
+        reason: String,
+    ) {
+        webSocket.close(code, reason)
+    }
+
+    fun next(): WebSocket = assertNotNull(sockets.poll(5, TimeUnit.SECONDS))
+}
 
 class WebSocketProviderTest {
-    @Test
-    fun `initial connectionState is Disconnected`() {
-        val provider = OkHttpWebSocketProvider()
-        assertIs<WebSocketConnectionState.Disconnected>(provider.connectionState)
-    }
+    private lateinit var server: MockWebServer
+    private val serverSide = ServerSide()
+    private val clock = TestBackoffClock()
+    private lateinit var socket: OkHttpWebSocketProvider
 
-    @Test
-    fun `Disconnected state carries null cause by default`() {
-        val state = WebSocketConnectionState.Disconnected()
-        assertTrue(state.cause == null)
-    }
-
-    @Test
-    fun `Disconnected state can carry a cause`() {
-        val ex = RuntimeException("test")
-        val state = WebSocketConnectionState.Disconnected(ex)
-        assertNotNull(state.cause)
-    }
-
-    @Test
-    fun `Connecting state is a distinct object`() {
-        val state: WebSocketConnectionState = WebSocketConnectionState.Connecting
-        assertIs<WebSocketConnectionState.Connecting>(state)
-    }
-
-    @Test
-    fun `Connected state is a distinct object`() {
-        val state: WebSocketConnectionState = WebSocketConnectionState.Connected
-        assertIs<WebSocketConnectionState.Connected>(state)
-    }
-
-    @Test
-    fun `messages flow is non-null`() {
-        val provider = OkHttpWebSocketProvider()
-        assertNotNull(provider.messages)
-    }
-
-    @Test
-    fun `sendText before connect throws IllegalStateException`() =
-        runTest {
-            val provider = OkHttpWebSocketProvider()
-            assertFailsWith<IllegalStateException> {
-                provider.sendText("oops")
-            }
-        }
-
-    @Test
-    fun `sendBinary before connect throws IllegalStateException`() =
-        runTest {
-            val provider = OkHttpWebSocketProvider()
-            assertFailsWith<IllegalStateException> {
-                provider.sendBinary(byteArrayOf(1, 2, 3))
-            }
-        }
-
-    @Test
-    fun `disconnect on unconnected provider does not throw`() {
-        val provider = OkHttpWebSocketProvider()
-        provider.disconnect() // already disconnected — should be idempotent
-        assertIs<WebSocketConnectionState.Disconnected>(provider.connectionState)
-    }
-
-    @Test
-    fun `connect to unreachable URL sets Disconnected after retries`() =
-        runTest {
-            val provider = OkHttpWebSocketProvider()
-            val ex =
-                try {
-                    provider.connect("ws://127.0.0.1:1", maxReconnectAttempts = 1)
-                    null
-                } catch (e: Throwable) {
-                    e
-                }
-            assertNotNull(ex)
-            assertIs<WebSocketConnectionState.Disconnected>(provider.connectionState)
-        }
-
-    // ------------------------------------------------------------------
-    // Binary send/receive tests (ITEM 4)
-    // ------------------------------------------------------------------
-
-    /**
-     * Creates a [MockWebServer] that upgrades to WebSocket and echoes each
-     * binary frame back to the sender.
-     */
-    private fun buildBinaryEchoServer(): MockWebServer {
-        val server = MockWebServer()
-        server.enqueue(
-            MockResponse().withWebSocketUpgrade(
-                object : WebSocketListener() {
-                    override fun onMessage(
-                        webSocket: WebSocket,
-                        bytes: ByteString,
-                    ) {
-                        webSocket.send(bytes)
-                    }
-                },
-            ),
-        )
-        return server
-    }
-
-    /**
-     * Creates a [MockWebServer] that upgrades to WebSocket and echoes each
-     * text frame back to the sender.
-     */
-    private fun buildTextEchoServer(): MockWebServer {
-        val server = MockWebServer()
-        server.enqueue(
-            MockResponse().withWebSocketUpgrade(
-                object : WebSocketListener() {
-                    override fun onMessage(
-                        webSocket: WebSocket,
-                        text: String,
-                    ) {
-                        webSocket.send(text)
-                    }
-
-                    override fun onMessage(
-                        webSocket: WebSocket,
-                        bytes: ByteString,
-                    ) {
-                        webSocket.send(bytes)
-                    }
-                },
-            ),
-        )
-        return server
-    }
-
-    @Test
-    fun `sendBinary sends a ByteArray binary frame and binaryMessages flow receives it`() {
-        val server = buildBinaryEchoServer()
+    @BeforeTest
+    fun setUp() {
+        server = MockWebServer()
         server.start()
-        val okClient =
-            OkHttpClient.Builder()
-                .readTimeout(0, TimeUnit.SECONDS)
-                .build()
-        val provider = OkHttpWebSocketProvider(okClient)
-        try {
-            kotlinx.coroutines.runBlocking {
-                provider.connect(server.url("/ws").toString().replace("http", "ws"), maxReconnectAttempts = 1)
-                assertIs<WebSocketConnectionState.Connected>(provider.connectionState)
-
-                val payload = byteArrayOf(0x01, 0x02, 0x03, 0xFF.toByte())
-                provider.sendBinary(payload)
-
-                val received = provider.binaryMessages.first()
-                assertContentEquals(payload, received, "Received binary frame should match sent payload")
-            }
-        } finally {
-            provider.disconnect()
-            runCatching { server.shutdown() } // tolerate "queue shutdown" race on teardown
-        }
+        socket = OkHttpWebSocketProvider(backoffClock = clock)
     }
 
-    @Test
-    fun `binaryMessages flow is non-null`() {
-        val provider = OkHttpWebSocketProvider()
-        assertNotNull(provider.binaryMessages)
+    @AfterTest
+    fun tearDown() {
+        socket.dispose()
+        runCatching { server.shutdown() }
     }
 
-    @Test
-    fun `mixed text and binary frames arrive on correct flows`() {
-        val server = buildTextEchoServer()
-        server.start()
-        val okClient =
-            OkHttpClient.Builder()
-                .readTimeout(0, TimeUnit.SECONDS)
-                .build()
-        val provider = OkHttpWebSocketProvider(okClient)
-        try {
-            kotlinx.coroutines.runBlocking {
-                provider.connect(server.url("/ws").toString().replace("http", "ws"), maxReconnectAttempts = 1)
-                assertIs<WebSocketConnectionState.Connected>(provider.connectionState)
+    private fun url(path: String = "/ws") = server.url(path).toString().replace("http://", "ws://")
 
-                // Send a binary frame and collect it from binaryMessages
-                val binaryPayload = byteArrayOf(0xDE.toByte(), 0xAD.toByte(), 0xBE.toByte(), 0xEF.toByte())
-                provider.sendBinary(binaryPayload)
-                val receivedBinary = provider.binaryMessages.first()
-                assertContentEquals(binaryPayload, receivedBinary)
-            }
-        } finally {
-            provider.disconnect()
-            runCatching { server.shutdown() } // tolerate "queue shutdown" race on teardown
-        }
-    }
+    private fun accept(times: Int = 1) = repeat(times) { server.enqueue(MockResponse().withWebSocketUpgrade(serverSide)) }
+
+    private fun refuse(times: Int = 1) = repeat(times) { server.enqueue(MockResponse().setResponseCode(503)) }
+
+    private suspend fun awaitState(predicate: (WebSocketConnectionState) -> Boolean) =
+        withTimeout(5_000) { socket.connectionState.first(predicate) }
+
+    private suspend fun nextMessage() = withTimeout(5_000) { socket.messages.first() }
 
     @Test
-    fun `sendBinary before connect throws IllegalStateException (binary path)`() =
-        runTest {
-            val provider = OkHttpWebSocketProvider()
-            assertFailsWith<IllegalStateException> {
-                provider.sendBinary(byteArrayOf(1, 2, 3))
-            }
-        }
+    fun `connect completes when open and echoes text and binary`() =
+        runBlocking<Unit> {
+            accept()
+            assertIs<WebSocketConnectionState.Disconnected>(socket.connectionState.value)
+            socket.connect(url())
+            assertIs<WebSocketConnectionState.Connected>(socket.connectionState.value)
 
-    // ------------------------------------------------------------------
-    // ITEM 7 — close() / AutoCloseable tests
-    // ------------------------------------------------------------------
-
-    @Test
-    fun `close() sets state to Disconnected`() {
-        val provider = OkHttpWebSocketProvider()
-        provider.close()
-        assertIs<WebSocketConnectionState.Disconnected>(provider.connectionState)
-    }
-
-    @Test
-    fun `connect() after close() throws IllegalStateException`() =
-        runTest {
-            val provider = OkHttpWebSocketProvider()
-            provider.close()
-            assertFailsWith<IllegalStateException> {
-                provider.connect("ws://127.0.0.1:1", maxReconnectAttempts = 1)
-            }
+            socket.sendText("hi")
+            assertEquals(WebSocketMessage.Text("hi"), nextMessage())
+            socket.sendBinary(byteArrayOf(1, -2, 3))
+            val binary = assertIs<WebSocketMessage.Binary>(nextMessage())
+            assertContentEquals(byteArrayOf(1, -2, 3), binary.data)
         }
 
     @Test
-    fun `sendText() after close() throws IllegalStateException`() =
-        runTest {
-            val provider = OkHttpWebSocketProvider()
-            provider.close()
-            assertFailsWith<IllegalStateException> {
-                provider.sendText("hello")
-            }
+    fun `a failed handshake throws without retrying`() =
+        runBlocking<Unit> {
+            refuse()
+            val error = assertFailsWith<WebSocketError> { socket.connect(url()) }
+            assertEquals(SyzygyErrorCode.networkUnavailable, error.code)
+            assertNotNull(assertIs<WebSocketConnectionState.Disconnected>(socket.connectionState.value).cause)
+            assertEquals(1, server.requestCount)
         }
 
     @Test
-    fun `sendBinary() after close() throws IllegalStateException`() =
-        runTest {
-            val provider = OkHttpWebSocketProvider()
-            provider.close()
-            assertFailsWith<IllegalStateException> {
-                provider.sendBinary(byteArrayOf(1, 2, 3))
-            }
+    fun `a handshake that never answers times out`() =
+        runBlocking<Unit> {
+            server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+            val quick = OkHttpWebSocketProvider(connectTimeoutSeconds = 1)
+            withTimeout(5_000) { assertFailsWith<WebSocketError> { quick.connect(url()) } }
+            quick.dispose()
         }
 
     @Test
-    fun `close() is idempotent — calling twice does not throw`() {
-        val provider = OkHttpWebSocketProvider()
-        provider.close()
-        provider.close() // should not throw
-        assertIs<WebSocketConnectionState.Disconnected>(provider.connectionState)
-    }
-
-    @Test
-    fun `OkHttpWebSocketProvider implements AutoCloseable`() {
-        // Verify use-with-resources pattern compiles and runs cleanly
-        OkHttpWebSocketProvider().use { provider ->
-            assertIs<WebSocketConnectionState.Disconnected>(provider.connectionState)
-        }
-    }
-
-    // ------------------------------------------------------------------
-    // BackoffClock injection tests (CODE FIX 1)
-    // ------------------------------------------------------------------
-
-    @Test
-    fun `injected TestBackoffClock is called on reconnect attempts`() =
-        runTest {
-            val backoffClock = TestBackoffClock()
-            // maxReconnectAttempts=2 means 1 failed attempt triggers 1 delay before giving up
-            val provider = OkHttpWebSocketProvider(backoffClock = backoffClock)
-            try {
-                provider.connect("ws://127.0.0.1:1", maxReconnectAttempts = 2)
-            } catch (_: Throwable) {
-                // expected — unreachable host
-            }
-            assertTrue(
-                backoffClock.recordedDelays.isNotEmpty(),
-                "TestBackoffClock should have been called at least once during reconnection",
-            )
+    fun `send while not connected throws the Foundation error`() =
+        runBlocking<Unit> {
+            assertEquals(SyzygyErrorCode.networkUnavailable, assertFailsWith<WebSocketError> { socket.sendText("x") }.code)
+            assertFailsWith<WebSocketError> { socket.sendBinary(ByteArray(1)) }
         }
 
     @Test
-    fun `no backoff delay when connect succeeds first attempt`() {
-        val server = MockWebServer()
-        server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {}))
-        server.start()
-        val backoffClock = TestBackoffClock()
-        val okClient =
-            OkHttpClient.Builder()
-                .readTimeout(0, TimeUnit.SECONDS)
-                .build()
-        val provider = OkHttpWebSocketProvider(okHttpClient = okClient, backoffClock = backoffClock)
-        try {
-            kotlinx.coroutines.runBlocking {
-                provider.connect(
-                    server.url("/ws").toString().replace("http", "ws"),
-                    maxReconnectAttempts = 3,
+    fun `an unexpected drop reconnects and messages keep flowing`() =
+        runBlocking<Unit> {
+            accept(2)
+            socket.connect(url())
+            serverSide.next().close(1011, "restart")
+
+            val second = serverSide.next()
+            awaitState { it is WebSocketConnectionState.Connected }
+            second.send("after")
+
+            assertEquals(WebSocketMessage.Text("after"), nextMessage())
+            assertEquals(listOf(0), clock.attempts)
+        }
+
+    @Test
+    fun `gives up after three reconnects and the counter resets after a success`() =
+        runBlocking<Unit> {
+            accept()
+            refuse(2)
+            accept()
+            refuse(3)
+            socket.connect(url())
+
+            serverSide.next().close(1011, null)
+            val second = serverSide.next()
+            awaitState { it is WebSocketConnectionState.Connected }
+            second.close(1011, null)
+
+            val state = awaitState { it is WebSocketConnectionState.Disconnected }
+            assertNotNull((state as WebSocketConnectionState.Disconnected).cause)
+            assertEquals(listOf(0, 1, 2, 0, 1, 2), clock.attempts)
+            assertEquals(7, server.requestCount)
+        }
+
+    @Test
+    fun `disconnect stays disconnected and the stream survives a later connect`() =
+        runBlocking<Unit> {
+            accept(2)
+            val received = async(Dispatchers.Default) { socket.messages.toList() }
+            socket.connect(url())
+            socket.sendText("one")
+            delay(200)
+            socket.disconnect()
+            socket.disconnect()
+            delay(200)
+
+            assertEquals(WebSocketConnectionState.Disconnected(), socket.connectionState.value)
+            assertEquals(1, server.requestCount)
+            assertEquals(emptyList(), clock.attempts)
+            assertFalse(received.isCompleted)
+
+            socket.connect(url())
+            socket.sendText("two")
+            delay(200)
+            socket.dispose()
+
+            val messages = withTimeout(5_000) { received.await() }
+            assertEquals(listOf<WebSocketMessage>(WebSocketMessage.Text("one"), WebSocketMessage.Text("two")), messages)
+        }
+
+    @Test
+    fun `disconnect during a reconnect stops it`() =
+        runBlocking<Unit> {
+            accept()
+            val slow =
+                OkHttpWebSocketProvider(
+                    backoffClock = { delay(60_000) },
                 )
-            }
-            assertEquals(0, backoffClock.recordedDelays.size, "No delay expected on first-attempt success")
-        } finally {
-            provider.close()
-            runCatching { server.shutdown() }
-        }
-    }
-
-    @Test
-    fun `backoff delay count matches failed reconnect attempts`() =
-        runTest {
-            val backoffClock = TestBackoffClock()
-            val maxAttempts = 3
-            val provider = OkHttpWebSocketProvider(backoffClock = backoffClock)
-            try {
-                provider.connect("ws://127.0.0.1:1", maxReconnectAttempts = maxAttempts)
-            } catch (_: Throwable) {
-                // expected
-            }
-            // With maxReconnectAttempts=3: attempt 1 fails → delay, attempt 2 fails → delay,
-            // attempt 3 fails → throw (no delay). So delays.size == maxAttempts - 1.
-            assertEquals(
-                maxAttempts - 1,
-                backoffClock.recordedDelays.size,
-                "Delay should be called once per failed attempt before the last one",
-            )
-        }
-
-    // ------------------------------------------------------------------
-    // dispose() alias tests (CODE FIX 2)
-    // ------------------------------------------------------------------
-
-    @Test
-    fun `dispose() sets state to Disconnected`() {
-        val provider = OkHttpWebSocketProvider()
-        provider.dispose()
-        assertIs<WebSocketConnectionState.Disconnected>(provider.connectionState)
-    }
-
-    @Test
-    fun `connect() after dispose() throws IllegalStateException`() =
-        runTest {
-            val provider = OkHttpWebSocketProvider()
-            provider.dispose()
-            assertFailsWith<IllegalStateException> {
-                provider.connect("ws://127.0.0.1:1", maxReconnectAttempts = 1)
-            }
+            slow.connect(url())
+            serverSide.next().close(1011, null)
+            withTimeout(5_000) { slow.connectionState.first { it == WebSocketConnectionState.Connecting } }
+            slow.disconnect()
+            delay(100)
+            assertEquals(WebSocketConnectionState.Disconnected(), slow.connectionState.value)
+            assertEquals(1, server.requestCount)
+            slow.dispose()
         }
 
     @Test
-    fun `dispose() is idempotent — calling twice does not throw`() {
-        val provider = OkHttpWebSocketProvider()
-        provider.dispose()
-        provider.dispose()
-        assertIs<WebSocketConnectionState.Disconnected>(provider.connectionState)
+    fun `connect while reconnecting opens a socket before returning`() =
+        runBlocking<Unit> {
+            accept(2)
+            val waiting = OkHttpWebSocketProvider(backoffClock = { delay(60_000) })
+            waiting.connect(url())
+            serverSide.next().close(1011, null)
+            withTimeout(5_000) { waiting.connectionState.first { it == WebSocketConnectionState.Connecting } }
+
+            withTimeout(5_000) { waiting.connect(url()) }
+
+            assertIs<WebSocketConnectionState.Connected>(waiting.connectionState.value)
+            waiting.dispose()
+        }
+
+    @Test
+    fun `events from a replaced socket are ignored`() =
+        runBlocking<Unit> {
+            accept(2)
+            socket.connect(url("/a"))
+            val old = serverSide.next()
+            socket.connect(url("/b"))
+            val current = serverSide.next()
+
+            old.send("stale")
+            old.close(1011, null)
+            delay(200)
+            current.send("fresh")
+
+            assertEquals(WebSocketMessage.Text("fresh"), nextMessage())
+            assertIs<WebSocketConnectionState.Connected>(socket.connectionState.value)
+            assertEquals(2, server.requestCount)
+        }
+
+    @Test
+    fun `concurrent connects share one socket`() =
+        runBlocking<Unit> {
+            accept(2)
+            (1..10).map { async(Dispatchers.Default) { socket.connect(url()) } }.awaitAll()
+            delay(200)
+            assertEquals(1, server.requestCount)
+            assertEquals(1, serverSide.opened.get())
+        }
+
+    @Test
+    fun `disconnect while connecting fails connect with cancelled`() =
+        runBlocking<Unit> {
+            server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+            val pending = async(Dispatchers.Default) { runCatching { socket.connect(url()) } }
+            server.takeRequest()
+            socket.disconnect()
+            val error = withTimeout(5_000) { pending.await() }.exceptionOrNull()
+            assertEquals(SyzygyErrorCode.cancelled, assertIs<WebSocketError>(error).code)
+            assertEquals(WebSocketConnectionState.Disconnected(), socket.connectionState.value)
+        }
+
+    @Test
+    fun `cancelling connect abandons the socket`() =
+        runBlocking<Unit> {
+            server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+            val job = launch(Dispatchers.Default) { socket.connect(url()) }
+            server.takeRequest()
+            job.cancel()
+            job.join()
+            assertEquals(WebSocketConnectionState.Disconnected(), socket.connectionState.value)
+        }
+
+    @Test
+    fun `handshake headers are sent and the provider is called per attempt`() =
+        runBlocking<Unit> {
+            accept(2)
+            val calls = AtomicInteger()
+            val withHeaders =
+                OkHttpWebSocketProvider(
+                    headers = mapOf("X-Static" to "s"),
+                    headerProvider = { mapOf("Authorization" to "Bearer ${calls.incrementAndGet()}") },
+                    backoffClock = clock,
+                )
+            withHeaders.connect(url())
+            serverSide.next().close(1011, null)
+            serverSide.next()
+
+            val first = server.takeRequest()
+            assertEquals("s", first.getHeader("X-Static"))
+            assertEquals("Bearer 1", first.getHeader("Authorization"))
+            assertEquals("Bearer 2", server.takeRequest().getHeader("Authorization"))
+            withHeaders.dispose()
+        }
+
+    @Test
+    fun `disconnect before any connect does nothing`() {
+        socket.disconnect()
+        socket.disconnect()
+        assertEquals(WebSocketConnectionState.Disconnected(), socket.connectionState.value)
     }
 
-    // ------------------------------------------------------------------
-    // MED-10: Concurrency tests — AtomicReference connect + disconnect
-    // ------------------------------------------------------------------
-
-    /**
-     * Verifies that concurrent connect() and disconnect() calls do not throw
-     * or corrupt the provider state. Exercises the AtomicReference fix from
-     * BLK-06 by racing two coroutines against each other.
-     */
     @Test
-    fun `concurrent connect and disconnect do not throw`() =
-        runBlocking {
-            val provider = OkHttpWebSocketProvider()
-            val connectJob =
-                launch {
-                    runCatching {
-                        // Unreachable host — will throw; that's expected
-                        provider.connect("ws://127.0.0.1:1", maxReconnectAttempts = 1)
+    fun `binary frames are not also delivered as text`() =
+        runBlocking<Unit> {
+            accept()
+            socket.connect(url())
+            socket.sendBinary(byteArrayOf(7))
+            socket.sendText("next")
+            assertIs<WebSocketMessage.Binary>(nextMessage())
+            assertEquals(WebSocketMessage.Text("next"), nextMessage())
+        }
+
+    @Test
+    fun `close and use dispose the provider`() =
+        runBlocking<Unit> {
+            accept()
+            val used = OkHttpWebSocketProvider()
+            used.use { it.connect(url()) }
+            used.close()
+            assertEquals(WebSocketConnectionState.Disconnected(), used.connectionState.value)
+            assertFailsWith<WebSocketError> { used.connect(url()) }
+            assertFailsWith<WebSocketError> { used.sendText("x") }
+            assertFailsWith<WebSocketError> { used.sendBinary(byteArrayOf(1)) }
+        }
+
+    @Test
+    fun `racing connect, disconnect and close leaves it disconnected`() =
+        runBlocking<Unit> {
+            accept(20)
+            repeat(20) {
+                val racing = OkHttpWebSocketProvider()
+                val connecting = launch(Dispatchers.Default) { runCatching { racing.connect(url()) } }
+                val closing =
+                    (1..3).map {
+                        launch(Dispatchers.Default) {
+                            racing.disconnect()
+                            racing.close()
+                        }
                     }
-                }
-            val disconnectJob =
-                launch {
-                    // Disconnect races connect — must not throw regardless of order
-                    runCatching { provider.disconnect() }
-                }
-            connectJob.join()
-            disconnectJob.join()
-            // Final state must be Disconnected regardless of interleaving
-            assertIs<WebSocketConnectionState.Disconnected>(provider.connectionState)
+                withTimeout(5_000) { (closing + connecting).forEach { it.join() } }
+                assertIs<WebSocketConnectionState.Disconnected>(racing.connectionState.value)
+            }
         }
 
     @Test
-    fun `concurrent close calls from multiple coroutines do not throw`() =
-        runBlocking {
-            val provider = OkHttpWebSocketProvider()
-            val jobs =
-                (1..5).map {
-                    launch { runCatching { provider.close() } }
-                }
-            jobs.forEach { it.join() }
-            assertIs<WebSocketConnectionState.Disconnected>(provider.connectionState)
+    fun `dispose is final, idempotent and leaves an app client open`() =
+        runBlocking<Unit> {
+            val app = OkHttpClient()
+            val provider = OkHttpWebSocketProvider(client = app)
+            provider.dispose()
+            provider.dispose()
+            assertFailsWith<WebSocketError> { provider.connect(url()) }
+            assertFailsWith<WebSocketError> { provider.sendText("x") }
+            assertNull(withTimeout(1_000) { provider.messages.toList() }.firstOrNull())
+            assertFalse(app.dispatcher.executorService.isShutdown)
         }
 }
