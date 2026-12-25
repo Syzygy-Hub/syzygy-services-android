@@ -1,10 +1,15 @@
 package com.syzygy.services.deviceservices
 
-import com.syzygy.services.persistence.SharedPreferencesStorageProvider
-import com.syzygyhub.foundation.contracts.storage.StorageKey
-import java.util.UUID
+import android.content.Context
+import android.content.SharedPreferences
+import android.os.Build
+import com.syzygy.services.persistence.commitOrThrow
+import com.syzygy.services.persistence.lazyPreferences
+import com.syzygyhub.foundation.primitives.id.SyzygyID
 
-private val DEVICE_ID_KEY = StorageKey<String>("syzygy.device.uuid")
+private const val DEVICE_ID_KEY = "syzygy.device.uuid"
+private const val DEVICE_PREFERENCES = "com.syzygy.services.device"
+private val deviceIdLock = Any()
 
 /**
  * Contract for accessing device-level metadata.
@@ -15,120 +20,60 @@ interface DeviceProvider {
      *
      * The ID persists across app launches and is generated once on first
      * access. It is **not** the Android `ANDROID_ID` — it is a random UUID
-     * stored in [SharedPreferences][com.syzygy.services.persistence.SharedPreferencesStorageProvider].
+     * kept in its own SharedPreferences file.
      */
     val deviceId: String
 
-    /**
-     * The platform identifier.
-     *
-     * Always `"android"` on Android targets; may return `"jvm"` in pure
-     * JVM test environments.
-     */
+    /** The platform identifier, `"android"`. */
     val platform: String
 
-    /**
-     * The OS release version string (e.g. `"14"` for Android 14).
-     *
-     * Obtained via reflection on `android.os.Build.VERSION.RELEASE`; falls
-     * back to the JVM `os.version` system property in non-Android
-     * environments.
-     */
+    /** The OS release version (e.g. `"14"`). */
     val osVersion: String
 
-    /**
-     * The host application's version name (e.g. `"2.3.1"`).
-     *
-     * Requires an Android [android.content.Context] to read from the
-     * `PackageManager`; returns `"unknown"` in stub/test environments.
-     */
+    /** The **app's** version name (e.g. `"2.3.1"`), or `"unknown"`. */
     val appVersion: String
 
-    /**
-     * `true` when the device is a software emulator rather than physical
-     * hardware.
-     *
-     * Detected via `Build.FINGERPRINT` containing `"generic"` on Android;
-     * always `false` in pure JVM environments.
-     */
+    /** `true` when `Build.FINGERPRINT` contains `"generic"`. */
     val isEmulator: Boolean
 }
 
-/**
- * [DeviceProvider] implementation that reads hardware metadata via reflection
- * (for compatibility with the pure-JVM build target) and persists [deviceId]
- * using [SharedPreferencesStorageProvider].
- *
- * @param storage The storage provider used to persist the device identifier.
- */
-class BuildDeviceProvider(
-    private val storage: SharedPreferencesStorageProvider = SharedPreferencesStorageProvider(),
+/** [DeviceProvider] backed by the Android system APIs. */
+class AndroidDeviceProvider internal constructor(
+    private val preferences: () -> SharedPreferences,
+    private val versionName: () -> String?,
 ) : DeviceProvider {
+    constructor(context: Context) : this(
+        lazyPreferences(context, DEVICE_PREFERENCES),
+        versionNameOf(context),
+    )
+
     /**
-     * Reads or generates a stable device UUID, persisting it so that the
-     * same ID is returned on subsequent calls.
+     * A random ID generated once and persisted.
      *
-     * @throws Exception if the underlying storage cannot be read or written.
-     * Do not fall back to an in-memory UUID — a UUID that changes per process
-     * breaks server-side device deduplication. Surface the error instead.
+     * @throws com.syzygyhub.foundation.contracts.storage.SyzygyStorageError when it
+     *   cannot be saved: a per-process ID would break server-side deduplication.
      */
     override val deviceId: String
-        get() {
-            val existing = storage.get(DEVICE_ID_KEY) { it }
-            if (existing != null) return existing
-            val newId = UUID.randomUUID().toString()
-            // Do not fall back to in-memory UUID — a UUID that changes per process
-            // breaks server-side device deduplication. Surface the error instead.
-            storage.set(newId, DEVICE_ID_KEY) { it }
-            return storage.get(DEVICE_ID_KEY) { it }
-                ?: throw IllegalStateException(
-                    "DeviceProvider: failed to persist device UUID to storage. " +
-                        "Cannot return an in-memory fallback — callers must handle this exception.",
-                )
-        }
-
-    /** Always `"android"` on Android targets; `"jvm"` in pure JVM environments. */
-    override val platform: String
-        get() {
-            val onAndroid =
-                runCatching {
-                    Class.forName("android.os.Build")
-                    true
-                }.getOrDefault(false)
-            return if (onAndroid) "android" else "jvm"
-        }
-
-    /**
-     * Returns `android.os.Build.VERSION.RELEASE` via reflection, falling
-     * back to the JVM `os.version` property.
-     */
-    override val osVersion: String
         get() =
-            runCatching {
-                val versionClass = Class.forName("android.os.Build\$VERSION")
-                versionClass.getField("RELEASE").get(null) as String
-            }.getOrElse { System.getProperty("os.version") ?: "unknown" }
+            synchronized(deviceIdLock) {
+                val prefs = preferences()
+                prefs.getString(DEVICE_ID_KEY, null) ?: SyzygyID.generate<DeviceProvider>().rawValue.also { id ->
+                    prefs.commitOrThrow { putString(DEVICE_ID_KEY, id) }
+                }
+            }
 
-    /**
-     * Returns `"unknown"` in stub environments; real Android targets would
-     * read from `PackageManager`.
-     */
+    override val platform: String get() = "android"
+
+    override val osVersion: String get() = Build.VERSION.RELEASE ?: "unknown"
+
     override val appVersion: String
-        get() =
-            runCatching {
-                // Would use context.packageManager.getPackageInfo(...).versionName on Android
-                System.getProperty("app.version") ?: "unknown"
-            }.getOrDefault("unknown")
+        get() = runCatching { versionName() }.getOrNull() ?: "unknown"
 
-    /**
-     * Detects an emulator by checking whether `Build.FINGERPRINT` contains
-     * `"generic"`. Returns `false` in pure JVM environments.
-     */
     override val isEmulator: Boolean
-        get() =
-            runCatching {
-                val fingerprint =
-                    Class.forName("android.os.Build").getField("FINGERPRINT").get(null) as String
-                fingerprint.contains("generic", ignoreCase = true)
-            }.getOrDefault(false)
+        get() = Build.FINGERPRINT?.contains("generic", ignoreCase = true) == true
+}
+
+private fun versionNameOf(context: Context): () -> String? {
+    val appContext = context.applicationContext ?: context
+    return { appContext.packageManager.getPackageInfo(appContext.packageName, 0).versionName }
 }

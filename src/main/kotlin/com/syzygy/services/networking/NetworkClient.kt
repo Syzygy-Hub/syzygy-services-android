@@ -1,29 +1,35 @@
 package com.syzygy.services.networking
 
+import com.syzygy.services.internal.RedactionPolicy
 import com.syzygyhub.foundation.contracts.logging.LoggerProtocol
 import com.syzygyhub.foundation.contracts.network.NetworkClientProtocol
 import com.syzygyhub.foundation.contracts.network.NetworkMethod
 import com.syzygyhub.foundation.contracts.network.NetworkRequest
 import com.syzygyhub.foundation.contracts.network.NetworkResponse
-import com.syzygyhub.foundation.errors.SyzygyError
 import com.syzygyhub.foundation.errors.SyzygyErrorCode
-import com.syzygyhub.foundation.errors.SyzygyErrorSeverity
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.Interceptor
+import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import okio.BufferedSink
 import java.io.IOException
+import java.io.InterruptedIOException
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 /**
  * Intercepts outbound [NetworkRequest]s before execution, allowing mutation of
- * headers, URLs, or bodies (e.g. for auth token injection or logging).
+ * headers, URLs, or bodies.
  */
 interface RequestInterceptor {
     /**
@@ -34,11 +40,9 @@ interface RequestInterceptor {
 }
 
 /**
- * Timeout configuration for [OkHttpNetworkClient].
- *
- * @property connectSeconds Maximum seconds to wait for a TCP connection.
- * @property readSeconds Maximum seconds to wait for a response read.
- * @property writeSeconds Maximum seconds to wait for a request body write.
+ * Socket timeouts for the client [OkHttpNetworkClient] creates itself. They are
+ * not applied to a client the app passes in. The whole exchange is additionally
+ * limited by [NetworkRequest.timeoutSeconds].
  */
 data class TimeoutConfiguration(
     val connectSeconds: Long = 30,
@@ -46,76 +50,56 @@ data class TimeoutConfiguration(
     val writeSeconds: Long = 30,
 )
 
-/**
- * A concrete [SyzygyError] produced by networking failures.
- *
- * @property code Machine-readable error code.
- * @property message Human-readable description.
- * @property severity The operational impact.
- * @property underlyingError The lower-level exception that caused this error.
- */
-class NetworkError(
-    override val code: SyzygyErrorCode,
-    override val message: String,
-    override val severity: SyzygyErrorSeverity = SyzygyErrorSeverity.ERROR,
-    override val underlyingError: Throwable? = null,
-) : Exception(message), SyzygyError
+private const val DEFAULT_TIMEOUT_SECONDS = 30.0
+private val RETRYABLE_METHODS = setOf(NetworkMethod.GET, NetworkMethod.HEAD, NetworkMethod.PUT, NetworkMethod.DELETE)
+private val RETRYABLE_STATUSES = setOf(408, 429, 500, 502, 503, 504)
 
-/** Maps an HTTP status code to a [NetworkError]. */
-internal fun httpStatusToError(
-    statusCode: Int,
-    body: String,
-): NetworkError =
-    when (statusCode) {
-        401 ->
-            NetworkError(
-                SyzygyErrorCode.unauthenticated,
-                "HTTP 401 Unauthenticated: $body",
-                SyzygyErrorSeverity.ERROR,
-            )
-        403 ->
-            NetworkError(
-                SyzygyErrorCode.forbidden,
-                "HTTP 403 Forbidden: $body",
-                SyzygyErrorSeverity.ERROR,
-            )
-        404 ->
-            NetworkError(
-                SyzygyErrorCode.notFound,
-                "HTTP 404 Not Found: $body",
-                SyzygyErrorSeverity.ERROR,
-            )
-        in 400..499 ->
-            NetworkError(
-                SyzygyErrorCode.unknown,
-                "HTTP $statusCode Client Error: $body",
-                SyzygyErrorSeverity.ERROR,
-            )
-        in 500..599 ->
-            NetworkError(
-                SyzygyErrorCode.serverError,
-                "HTTP $statusCode Server Error: $body",
-                SyzygyErrorSeverity.ERROR,
-            )
-        else ->
-            NetworkError(
-                SyzygyErrorCode.unknown,
-                "HTTP $statusCode Unexpected: $body",
-                SyzygyErrorSeverity.ERROR,
-            )
+// OkHttp resends by itself on 408 and on "503 Retry-After: 0". Both are turned off
+// by giving Retry-After a value it does not recognise, so that only this client counts
+// attempts. Connection recovery stays on for the fallback between a host's addresses;
+// POST and PATCH bodies are one-shot, so a request that was sent is not sent again.
+private val noHiddenRetry =
+    Interceptor { chain ->
+        val response = chain.proceed(chain.request())
+        val retryAfter = response.header("Retry-After")?.trim()
+        val replacement =
+            when {
+                response.code == 408 && retryAfter == null -> "none"
+                (response.code == 408 || response.code == 503) && retryAfter?.toLongOrNull() == 0L -> "0.0"
+                else -> null
+            }
+        if (replacement == null) response else response.newBuilder().header("Retry-After", replacement).build()
     }
+
+private class OneShotBody(
+    private val body: RequestBody,
+) : RequestBody() {
+    override fun contentType(): MediaType? = body.contentType()
+
+    override fun contentLength(): Long = body.contentLength()
+
+    override fun writeTo(sink: BufferedSink) = body.writeTo(sink)
+
+    override fun isOneShot(): Boolean = true
+}
+
+private fun isRetryable(request: NetworkRequest): Boolean =
+    request.method in RETRYABLE_METHODS ||
+        request.headers.keys.any { it.equals("Idempotency-Key", ignoreCase = true) }
 
 /**
  * OkHttp-backed implementation of [NetworkClientProtocol].
  *
- * Supports GET, POST, PUT, DELETE, and PATCH via [execute], with
- * convenience wrappers for each method. Requests pass through all registered
- * [interceptors] before being sent and are retried up to [maxRetries] times
- * with exponential back-off on transport-level failures.
+ * A request is attempted up to `maxRetries + 1` times, only when it is GET, HEAD,
+ * PUT, DELETE or carries an `Idempotency-Key` header, and only after a transport
+ * failure, a timeout or status 408, 429, 500, 502, 503 or 504. Any final non-2xx
+ * response throws a [NetworkError].
  *
- * @param timeouts Timeout settings applied to the underlying [OkHttpClient].
- * @param interceptors List of [RequestInterceptor]s applied in order.
- * @param maxRetries Maximum number of retry attempts on transport errors.
+ * @param timeouts Socket timeouts, used only when [client] is `null`.
+ * @param interceptors [RequestInterceptor]s applied in order.
+ * @param maxRetries Retries after the first attempt; 0 means exactly one attempt.
+ * @param client The app's own [OkHttpClient] (for certificate pinning, proxies and
+ *   so on). It is never shut down by this class.
  */
 class OkHttpNetworkClient(
     timeouts: TimeoutConfiguration = TimeoutConfiguration(),
@@ -123,111 +107,121 @@ class OkHttpNetworkClient(
     private val maxRetries: Int = 3,
     private val logger: LoggerProtocol? = null,
     private val backoffClock: BackoffClock = ExponentialBackoffClock(),
-) : NetworkClientProtocol, AutoCloseable {
+    client: OkHttpClient? = null,
+) : NetworkClientProtocol,
+    AutoCloseable {
+    private val ownsClient = client == null
+
     private val okHttpClient: OkHttpClient =
-        OkHttpClient.Builder()
-            .connectTimeout(timeouts.connectSeconds, TimeUnit.SECONDS)
-            .readTimeout(timeouts.readSeconds, TimeUnit.SECONDS)
-            .writeTimeout(timeouts.writeSeconds, TimeUnit.SECONDS)
+        (
+            client?.newBuilder() ?: OkHttpClient.Builder()
+                .connectTimeout(timeouts.connectSeconds, TimeUnit.SECONDS)
+                .readTimeout(timeouts.readSeconds, TimeUnit.SECONDS)
+                .writeTimeout(timeouts.writeSeconds, TimeUnit.SECONDS)
+        )
+            .addNetworkInterceptor(noHiddenRetry)
             .build()
 
-    /** Whether this client has been closed. */
+    private val calls: MutableSet<Call> = Collections.newSetFromMap(ConcurrentHashMap<Call, Boolean>())
+
     @Volatile
     private var closed = false
 
-    /**
-     * Releases the underlying [OkHttpClient] dispatcher and connection pool.
-     *
-     * After calling [close], any further [execute] call throws [IllegalStateException].
-     */
+    /** Cancels requests in flight and makes further [execute] calls throw. */
     override fun close() {
         closed = true
-        okHttpClient.dispatcher.executorService.shutdown()
-        okHttpClient.connectionPool.evictAll()
+        calls.forEach { it.cancel() }
+        if (ownsClient) {
+            okHttpClient.dispatcher.executorService.shutdown()
+            okHttpClient.connectionPool.evictAll()
+        }
     }
 
-    /**
-     * Alias for [close] — releases all resources held by this client.
-     *
-     * Provided for callers following the cross-platform Syzygy dispose convention.
-     *
-     * @see close
-     */
+    /** Same as [close]. */
     override fun dispose() = close()
 
     /**
-     * Executes [request] after passing it through all interceptors, retrying
-     * on transport failures with exponential back-off.
+     * Executes [request] after passing it through all interceptors.
      *
-     * @throws IllegalStateException when this client has been [close]d.
-     * @throws NetworkError on HTTP 4xx/5xx or transport failure after all retries.
+     * @throws NetworkError on a non-2xx response, a transport failure or timeout,
+     *   or with code `cancelled` once disposed.
      */
-    override suspend fun execute(request: NetworkRequest): NetworkResponse {
-        check(!closed) { "OkHttpNetworkClient has been closed" }
-        val intercepted = interceptors.fold(request) { acc, interceptor -> interceptor.intercept(acc) }
+    override suspend fun execute(request: NetworkRequest): NetworkResponse = execute(request, okHttpClient)
 
-        // Log request (headers minus Authorization)
+    /** [execute] with redirects off, whatever the app's client allows. Used for token refresh. */
+    internal suspend fun executeWithoutRedirects(request: NetworkRequest): NetworkResponse =
+        execute(request, okHttpClient.newBuilder().followRedirects(false).followSslRedirects(false).build())
+
+    private suspend fun execute(
+        request: NetworkRequest,
+        baseClient: OkHttpClient,
+    ): NetworkResponse {
+        if (closed) throw disposedError()
+        val intercepted = interceptors.fold(request) { acc, interceptor -> interceptor.intercept(acc) }
+        val safeUrl = RedactionPolicy.redactUrl(intercepted.url)
+        val okRequest = buildRequest(intercepted)
+
         logger?.debug(
-            "NetworkClient request: ${intercepted.method.value} ${intercepted.url}",
+            "NetworkClient request: ${intercepted.method.value} $safeUrl",
             buildMap {
                 put("method", intercepted.method.value)
-                put("url", intercepted.url)
+                put("url", safeUrl)
                 put("body_size", (intercepted.body?.size ?: 0).toString())
-                intercepted.headers
-                    .filterKeys { it.lowercase() != "authorization" }
-                    .forEach { (k, v) -> put("header.$k", v) }
+                RedactionPolicy.redactMap(intercepted.headers).forEach { (k, v) -> put("header.$k", v) }
             },
         )
 
+        val attempts = if (isRetryable(intercepted)) maxOf(0, maxRetries) + 1 else 1
+        val seconds = intercepted.timeoutSeconds.takeIf { it > 0 } ?: DEFAULT_TIMEOUT_SECONDS
+        val callClient =
+            baseClient
+                .newBuilder()
+                .callTimeout(maxOf(1L, (seconds * 1000).toLong()), TimeUnit.MILLISECONDS)
+                .build()
         val startMs = System.currentTimeMillis()
-        var lastError: Throwable? = null
-        repeat(maxRetries) { attempt ->
-            try {
-                val response = executeOnce(intercepted)
-                val elapsedMs = System.currentTimeMillis() - startMs
-                logger?.debug(
-                    "NetworkClient response: ${response.statusCode} ${intercepted.url}",
-                    mapOf(
-                        "status_code" to response.statusCode.toString(),
-                        "elapsed_ms" to elapsedMs.toString(),
-                        "body_size" to response.data.size.toString(),
-                    ),
-                )
-                return response
-            } catch (e: NetworkError) {
-                val elapsedMs = System.currentTimeMillis() - startMs
+
+        var attempt = 0
+        while (true) {
+            var retryAfterMs: Long? = null
+            val error: NetworkError =
+                try {
+                    val response = executeOnce(callClient, okRequest)
+                    logger?.debug(
+                        "NetworkClient response: ${response.statusCode} $safeUrl",
+                        mapOf(
+                            "status_code" to response.statusCode.toString(),
+                            "elapsed_ms" to (System.currentTimeMillis() - startMs).toString(),
+                            "body_size" to response.data.size.toString(),
+                        ),
+                    )
+                    if (response.isSuccess) return response
+                    retryAfterMs = retryAfterMillis(response.headers)
+                    httpError(response.statusCode, response.headers, response.data)
+                } catch (e: IOException) {
+                    if (closed) throw disposedError()
+                    transportError(e)
+                }
+
+            if (closed) throw disposedError()
+            val status = error.statusCode
+            val mayRetry = status == null || status in RETRYABLE_STATUSES
+            if (!mayRetry || attempt + 1 >= attempts) {
                 logger?.error(
-                    "NetworkClient error: ${e.code.rawValue} ${intercepted.url}",
-                    e,
-                    mapOf(
-                        "status_code" to e.code.rawValue,
-                        "elapsed_ms" to elapsedMs.toString(),
-                    ),
+                    "NetworkClient error: ${error.code.rawValue} $safeUrl",
+                    error,
+                    mapOf("attempts" to (attempt + 1).toString(), "url" to safeUrl),
                 )
-                // Do not retry HTTP-level errors (4xx/5xx) — only transport errors
-                throw e
-            } catch (e: Throwable) {
-                lastError = e
-                logger?.warning(
-                    "NetworkClient transport error (attempt ${attempt + 1}/$maxRetries): ${e.message}",
-                    mapOf("url" to intercepted.url, "attempt" to (attempt + 1).toString()),
-                )
-                backoffClock.delay(attempt)
+                throw error
             }
-        }
-        val finalError =
-            NetworkError(
-                SyzygyErrorCode.networkUnavailable,
-                "Request failed after $maxRetries retries: ${lastError?.message}",
-                SyzygyErrorSeverity.ERROR,
-                lastError,
+            logger?.warning(
+                "NetworkClient retrying after ${error.message} (attempt ${attempt + 1}/$attempts)",
+                mapOf("url" to safeUrl, "attempt" to (attempt + 1).toString()),
             )
-        logger?.error(
-            "NetworkClient gave up after $maxRetries retries: ${intercepted.url}",
-            finalError,
-            mapOf("url" to intercepted.url),
-        )
-        throw finalError
+            val wait = retryAfterMs
+            if (wait != null) backoffClock.delayMillis(wait) else backoffClock.delay(attempt)
+            attempt++
+            if (closed) throw disposedError()
+        }
     }
 
     /** Convenience wrapper for GET requests. */
@@ -263,24 +257,51 @@ class OkHttpNetworkClient(
         headers: Map<String, String> = emptyMap(),
     ): NetworkResponse = execute(NetworkRequest(url, NetworkMethod.PATCH, headers, body))
 
-    private suspend fun executeOnce(request: NetworkRequest): NetworkResponse =
+    private fun buildRequest(request: NetworkRequest): Request =
+        try {
+            val contentType =
+                request.headers.entries.firstOrNull { it.key.equals("Content-Type", ignoreCase = true) }?.value
+            val needsBody =
+                request.method == NetworkMethod.POST ||
+                    request.method == NetworkMethod.PUT ||
+                    request.method == NetworkMethod.PATCH
+            val bytes = request.body ?: if (needsBody) ByteArray(0) else null
+            val body = bytes?.toRequestBody((contentType ?: "application/json").toMediaTypeOrNull())
+            Request.Builder()
+                .url(request.url)
+                .method(request.method.value, if (isRetryable(request)) body else body?.let(::OneShotBody))
+                .apply { request.headers.forEach { (k, v) -> addHeader(k, v) } }
+                .build()
+        } catch (_: IllegalArgumentException) {
+            // The cause is dropped: OkHttp quotes the URL or header value in it.
+            throw NetworkError(SyzygyErrorCode.unknown, "Invalid request")
+        }
+
+    private fun retryAfterMillis(headers: Map<String, String>): Long? {
+        val value = headers.entries.firstOrNull { it.key.equals("Retry-After", ignoreCase = true) }?.value
+        val seconds = value?.trim()?.toDoubleOrNull()?.takeIf { it >= 0 } ?: return null
+        return minOf(ExponentialBackoffClock.BACKOFF_CAP_MS.toDouble(), seconds * 1000).toLong()
+    }
+
+    private fun transportError(cause: IOException): NetworkError {
+        val code =
+            if (cause is InterruptedIOException) SyzygyErrorCode.timeout else SyzygyErrorCode.networkUnavailable
+        val what = if (cause is InterruptedIOException) "timed out" else "failed"
+        return NetworkError(code, "Request $what (${cause.javaClass.simpleName})", underlyingError = cause)
+    }
+
+    private suspend fun executeOnce(
+        client: OkHttpClient,
+        request: Request,
+    ): NetworkResponse =
         suspendCancellableCoroutine { cont ->
-            val body =
-                request.body?.let {
-                    val contentType =
-                        (request.headers["Content-Type"] ?: "application/json").toMediaTypeOrNull()
-                    it.toRequestBody(contentType)
-                }
-
-            val okRequest =
-                Request.Builder()
-                    .url(request.url)
-                    .method(request.method.value, body)
-                    .apply { request.headers.forEach { (k, v) -> addHeader(k, v) } }
-                    .build()
-
-            val call = okHttpClient.newCall(okRequest)
-            cont.invokeOnCancellation { call.cancel() }
+            val call = client.newCall(request)
+            calls.add(call)
+            cont.invokeOnCancellation {
+                calls.remove(call)
+                call.cancel()
+            }
+            if (closed) call.cancel()
 
             call.enqueue(
                 object : Callback {
@@ -288,6 +309,7 @@ class OkHttpNetworkClient(
                         call: Call,
                         e: IOException,
                     ) {
+                        calls.remove(call)
                         cont.resumeWithException(e)
                     }
 
@@ -295,23 +317,19 @@ class OkHttpNetworkClient(
                         call: Call,
                         response: Response,
                     ) {
-                        response.use { resp ->
-                            val responseBody = resp.body?.bytes() ?: ByteArray(0)
-                            val headers = resp.headers.toMap()
-                            val networkResponse =
-                                NetworkResponse(
-                                    statusCode = resp.code,
-                                    data = responseBody,
-                                    headers = headers,
-                                )
-                            if (!networkResponse.isSuccess) {
-                                cont.resumeWithException(
-                                    httpStatusToError(resp.code, responseBody.decodeToString()),
-                                )
-                            } else {
-                                cont.resume(networkResponse)
+                        // Reading the body can fail; it must still resume the caller.
+                        val result =
+                            runCatching {
+                                response.use { resp ->
+                                    NetworkResponse(
+                                        statusCode = resp.code,
+                                        data = resp.body?.bytes() ?: ByteArray(0),
+                                        headers = resp.headers.toMap(),
+                                    )
+                                }
                             }
-                        }
+                        calls.remove(call)
+                        result.fold({ cont.resume(it) }, { cont.resumeWithException(it) })
                     }
                 },
             )

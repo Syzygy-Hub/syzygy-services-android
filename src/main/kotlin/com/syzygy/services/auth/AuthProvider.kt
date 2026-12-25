@@ -1,262 +1,337 @@
 package com.syzygy.services.auth
 
+import android.content.Context
+import com.syzygy.services.internal.Json
+import com.syzygy.services.internal.warn
+import com.syzygy.services.networking.AuthenticatedNetworkClient
+import com.syzygy.services.networking.NetworkError
 import com.syzygy.services.networking.OkHttpNetworkClient
-import com.syzygy.services.persistence.EncryptedStorageProvider
+import com.syzygy.services.networking.httpError
+import com.syzygy.services.persistence.SecureStorageProvider
 import com.syzygyhub.foundation.contracts.auth.AuthProvider
 import com.syzygyhub.foundation.contracts.auth.AuthState
 import com.syzygyhub.foundation.contracts.auth.AuthToken
+import com.syzygyhub.foundation.contracts.logging.LoggerProtocol
+import com.syzygyhub.foundation.contracts.network.NetworkClientProtocol
 import com.syzygyhub.foundation.contracts.network.NetworkMethod
 import com.syzygyhub.foundation.contracts.network.NetworkRequest
+import com.syzygyhub.foundation.contracts.network.NetworkResponse
 import com.syzygyhub.foundation.contracts.storage.StorageKey
+import com.syzygyhub.foundation.contracts.storage.StorageProvider
 import com.syzygyhub.foundation.primitives.time.SyzygyTimestamp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import java.net.URLEncoder
 import java.util.Base64
 
-// ------------------------------------------------------------------
-// Storage keys for JWT credential persistence
-// ------------------------------------------------------------------
-
-private val ACCESS_TOKEN_KEY = StorageKey<String>("auth.access_token")
-private val REFRESH_TOKEN_KEY = StorageKey<String>("auth.refresh_token")
-private val EXPIRES_AT_KEY = StorageKey<Long>("auth.expires_at")
+private val ACCESS_TOKEN_KEY = StorageKey.string("auth.access_token")
+private val REFRESH_TOKEN_KEY = StorageKey.string("auth.refresh_token")
+private val EXPIRES_AT_KEY = StorageKey.long("auth.expires_at")
 
 /**
- * Decodes the `exp` claim (Unix epoch seconds) from the payload of a JWT
- * without verifying the signature.
- *
+ * Reads the `exp` claim (Unix seconds) of a JWT without verifying the signature.
  * Returns `null` when the token is malformed or the claim is absent.
  */
 internal fun decodeJwtExpiry(jwt: String): Long? =
     runCatching {
-        val parts = jwt.split(".")
-        if (parts.size < 2) return null
-        val payload = parts[1]
-        // JWT uses URL-safe Base64 without padding
-        val padded = payload + "=".repeat((4 - payload.length % 4) % 4)
-        val json = String(Base64.getUrlDecoder().decode(padded), Charsets.UTF_8)
-        val match = Regex(""""exp"\s*:\s*(\d+)""").find(json)
-        match?.groupValues?.get(1)?.toLong()
+        val payload = jwt.split(".")[1].trimEnd('=')
+        val json = String(Base64.getUrlDecoder().decode(payload), Charsets.UTF_8)
+        (Json.parseObject(json)?.get("exp") as? Number)?.toLong()
     }.getOrNull()
 
 /**
- * Errors produced by [JWTAuthProvider].
- */
-sealed class AuthError(message: String) : Exception(message) {
-    /** No refresh token is available to perform a refresh. */
-    object NoRefreshToken : AuthError("No refresh token available")
-
-    /** The token refresh network call is not yet wired to a back-end. */
-    object RefreshNotImplemented : AuthError("Token refresh stub — wire to a real endpoint")
-
-    /** The refresh endpoint URL is not configured. */
-    object RefreshUrlNotConfigured : AuthError("Refresh URL is not configured")
-
-    /** The refresh network call failed. */
-    class RefreshFailed(cause: Throwable) : AuthError("Token refresh failed: ${cause.message}")
-
-    /** The refresh response could not be parsed into a valid [AuthToken]. */
-    object RefreshResponseInvalid : AuthError("Token refresh response did not contain a valid access token")
-}
-
-/**
- * JWT-aware implementation of [AuthProvider].
+ * JWT [AuthProvider] with persisted tokens and OAuth 2.0 token refresh.
  *
- * Tokens are stored in [EncryptedStorageProvider] for at-rest security.
- * The [state] [StateFlow] transitions automatically when tokens are stored
- * or cleared.
+ * The stored token is loaded in the background as soon as the provider is
+ * created; await [restore] to know when [state] reflects it. [authenticate] and
+ * [signOut] update [state] immediately and write to storage in call order; await
+ * [awaitPendingWrites] when the write must have finished.
  *
- * ### Token refresh
- * When [networkClient] and [refreshUrl] are provided, [refresh] performs a
- * real HTTP POST to [refreshUrl] with the current refresh token in the request
- * body (`{"refresh_token":"<token>"}`).  The response is expected to be a flat
- * JSON object containing at least `"access_token"` and optionally
- * `"refresh_token"` and `"expires_in"` (seconds from now).
- *
- * On successful refresh:
- * 1. The new [AuthToken] is persisted via [EncryptedStorageProvider].
- * 2. [state] transitions to [AuthState.Authenticated].
- *
- * On failure:
- * 1. All stored tokens are cleared.
- * 2. [state] transitions to [AuthState.Unauthenticated].
- * 3. An [AuthError] subtype is thrown.
- *
- * Auto-refresh: if the current access token carries an `exp` JWT claim that
- * is already in the past, [refresh] is triggered automatically from [state]
- * initialisation and from [authenticate] when an expired token is stored.
- *
- * @param storage The encrypted key-value store used to persist tokens across
- *   process restarts.
- * @param networkClient The [OkHttpNetworkClient] used for token refresh
- *   requests. When `null`, [refresh] throws [AuthError.RefreshNotImplemented].
- * @param refreshUrl The endpoint used to exchange a refresh token for a new
- *   access token.  When blank/null, [refresh] throws
- *   [AuthError.RefreshUrlNotConfigured].
+ * @param storage Where the token is kept. Use [SecureStorageProvider] (the default
+ *   of the `Context` constructor).
+ * @param refreshConfig Token endpoint; without it [refresh] throws.
+ * @param refreshClient A plain client used only for refresh. Never pass an
+ *   [AuthenticatedNetworkClient]. Redirects are never followed for an
+ *   [OkHttpNetworkClient]; another implementation must not follow them either.
+ * @param biometricAuthenticator Used by the biometric methods; `null` means unavailable.
  */
 class JWTAuthProvider(
-    private val storage: EncryptedStorageProvider = EncryptedStorageProvider(),
-    private val networkClient: OkHttpNetworkClient? = null,
-    private val refreshUrl: String? = null,
+    private val storage: StorageProvider,
+    private val refreshConfig: TokenRefreshConfig? = null,
+    refreshClient: NetworkClientProtocol? = null,
+    private val biometricAuthenticator: BiometricAuthenticator? = null,
+    private val logger: LoggerProtocol? = null,
 ) : AuthProvider {
-    private val _state = MutableStateFlow<AuthState>(AuthState.Unauthenticated)
+    /** Stores the token with [SecureStorageProvider] and uses the system biometric prompt. */
+    constructor(
+        context: Context,
+        refreshConfig: TokenRefreshConfig? = null,
+        refreshClient: NetworkClientProtocol? = null,
+        biometricAuthenticator: BiometricAuthenticator? = AndroidBiometricAuthenticator(context),
+        logger: LoggerProtocol? = null,
+    ) : this(SecureStorageProvider(context), refreshConfig, refreshClient, biometricAuthenticator, logger)
 
-    /** Hot stream of the current [AuthState]. Emits the latest state immediately on collection. */
-    override val state: StateFlow<AuthState> = _state.asStateFlow()
+    private class Flight(
+        val generation: Long,
+        val result: Deferred<AuthToken>,
+    )
 
     init {
-        // Restore persisted token on initialisation
-        val accessToken = storage.get(ACCESS_TOKEN_KEY) { it }
-        val refreshToken = storage.get(REFRESH_TOKEN_KEY) { it }
-        val expiresAt = storage.get(EXPIRES_AT_KEY) { it.toLong() }
-        if (accessToken != null) {
-            val token =
-                AuthToken(
-                    accessToken = accessToken,
-                    refreshToken = refreshToken,
-                    expiresAt =
-                        expiresAt?.let {
-                            com.syzygyhub.foundation.primitives.time.SyzygyTimestamp(it)
-                        },
-                )
-            _state.value =
-                if (token.isExpired) AuthState.Expired(token) else AuthState.Authenticated(token)
+        require(refreshClient !is AuthenticatedNetworkClient) { "refreshClient must not be an authenticated client" }
+    }
+
+    private val client: NetworkClientProtocol by lazy { refreshClient ?: OkHttpNetworkClient(maxRetries = 0) }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val lock = Any()
+    private val _state = MutableStateFlow<AuthState>(AuthState.Unauthenticated)
+
+    override val state: StateFlow<AuthState> = _state.asStateFlow()
+
+    // All guarded by lock. generation counts authenticate() and signOut() calls.
+    private var token: AuthToken? = null
+    private var generation = 0L
+    private var signedOutAt = 0L
+    private var flight: Flight? = null
+    private var lastWrite: Job? = null
+
+    private val restoring: Deferred<Unit> = scope.async { load() }
+
+    /** Waits until the stored token has been loaded. Safe to call repeatedly. */
+    suspend fun restore() = restoring.await()
+
+    /** Waits until every storage write requested so far has finished. */
+    suspend fun awaitPendingWrites() {
+        synchronized(lock) { lastWrite }?.join()
+    }
+
+    internal fun currentToken(): AuthToken? = synchronized(lock) { token }
+
+    override fun authenticate(token: AuthToken) {
+        synchronized(lock) {
+            generation++
+            apply(token, AuthState.Authenticated(token))
+            persist(token)
+        }
+    }
+
+    override fun signOut() {
+        synchronized(lock) {
+            generation++
+            signedOutAt = generation
+            apply(null, AuthState.Unauthenticated)
+            delete()
         }
     }
 
     /**
-     * Stores [token] in encrypted storage and transitions [state] to
-     * [AuthState.Authenticated].
-     */
-    override fun authenticate(token: AuthToken) {
-        storage.set(token.accessToken, ACCESS_TOKEN_KEY) { it }
-        token.refreshToken?.let { storage.set(it, REFRESH_TOKEN_KEY) { v -> v } }
-        token.expiresAt?.let { storage.set(it.millisecondsSinceEpoch, EXPIRES_AT_KEY) { v -> v.toString() } }
-        _state.value = AuthState.Authenticated(token)
-    }
-
-    /**
-     * Performs a real token refresh via [networkClient] if configured, or throws
-     * [AuthError.RefreshNotImplemented] when no client is wired.
+     * Exchanges the refresh token for a new access token. Concurrent calls share
+     * one request. If [authenticate] is called meanwhile, the newer token is
+     * kept and returned.
      *
-     * The request body is `{"refresh_token":"<token>"}` sent as JSON to [refreshUrl].
-     * A successful response must contain `"access_token"` in a flat JSON object.
-     * Optional fields `"refresh_token"` and `"expires_in"` (seconds) are also parsed.
-     *
-     * On failure all stored tokens are cleared and [state] transitions to
-     * [AuthState.Unauthenticated] before the error is re-thrown.
-     *
-     * Auto-refresh on expired JWT: callers may check [AuthToken.isExpired] (which
-     * uses the `exp` claim decoded by [decodeJwtExpiry]) before calling protected
-     * endpoints and invoke [refresh] proactively.
-     *
-     * @throws AuthError.NoRefreshToken when no refresh token is stored.
-     * @throws AuthError.RefreshNotImplemented when [networkClient] is null.
-     * @throws AuthError.RefreshUrlNotConfigured when [refreshUrl] is blank.
-     * @throws AuthError.RefreshFailed on network or HTTP errors.
-     * @throws AuthError.RefreshResponseInvalid when the response lacks an access token.
+     * @throws AuthError
      */
     override suspend fun refresh(): AuthToken {
-        val current = _state.value.token ?: throw AuthError.NoRefreshToken
-        val refreshToken = current.refreshToken ?: throw AuthError.NoRefreshToken
-
-        if (networkClient == null) throw AuthError.RefreshNotImplemented
-        if (refreshUrl.isNullOrBlank()) throw AuthError.RefreshUrlNotConfigured
-
-        _state.value = AuthState.Refreshing
-
-        return try {
-            val body = """{"refresh_token":"$refreshToken"}""".toByteArray(Charsets.UTF_8)
-            val response =
-                networkClient.execute(
-                    NetworkRequest(
-                        url = refreshUrl,
-                        method = NetworkMethod.POST,
-                        headers = mapOf("Content-Type" to "application/json"),
-                        body = body,
-                    ),
-                )
-            val json = response.data.decodeToString()
-            val newAccessToken = parseJsonValue(json, "access_token") ?: throw AuthError.RefreshResponseInvalid
-            val newRefreshToken = parseJsonValue(json, "refresh_token")
-            val expiresIn = parseJsonValue(json, "expires_in")?.toLongOrNull()
-            val expiresAt =
-                expiresIn?.let {
-                    SyzygyTimestamp(System.currentTimeMillis() + it * 1000)
-                } ?: newAccessToken.let {
-                    decodeJwtExpiry(it)?.let { exp -> SyzygyTimestamp(exp * 1000) }
+        restore()
+        val current =
+            synchronized(lock) {
+                val refreshToken = token?.refreshToken
+                val config = refreshConfig
+                if (refreshToken == null || config == null) throw AuthError.RefreshNotConfigured()
+                flight?.takeIf { it.generation == generation } ?: run {
+                    val startedAt = generation
+                    val result =
+                        scope.async(start = CoroutineStart.LAZY) { perform(config, refreshToken, startedAt) }
+                    Flight(startedAt, result).also {
+                        flight = it
+                        _state.value = AuthState.Refreshing
+                    }
                 }
-            val newToken =
-                AuthToken(
-                    accessToken = newAccessToken,
-                    refreshToken = newRefreshToken ?: refreshToken,
-                    expiresAt = expiresAt,
-                )
-            authenticate(newToken)
-            newToken
-        } catch (e: AuthError) {
-            signOut()
+            }
+        // Started here so it runs even if this caller is cancelled before awaiting.
+        current.result.start()
+        return current.result.await()
+    }
+
+    override fun canUseBiometric(): Boolean =
+        runCatching {
+            biometricAuthenticator?.isAvailable() == true
+        }.getOrDefault(false)
+
+    override suspend fun authenticateWithBiometric(reason: String): Boolean =
+        try {
+            biometricAuthenticator?.authenticate(reason) == true
+        } catch (e: CancellationException) {
             throw e
-        } catch (e: Throwable) {
-            signOut()
-            throw AuthError.RefreshFailed(e)
-        }
-    }
-
-    // ------------------------------------------------------------------
-    // JSON helpers (minimal, avoids adding a JSON library dependency)
-    // ------------------------------------------------------------------
-
-    /**
-     * Extracts a string value for [key] from a flat JSON object string.
-     * Returns `null` when the key is absent.
-     */
-    private fun parseJsonValue(
-        json: String,
-        key: String,
-    ): String? {
-        val pattern = Regex(""""$key"\s*:\s*"([^"]*)"""")
-        return pattern.find(json)?.groupValues?.get(1)
-    }
-
-    /**
-     * Returns whether biometric authentication is available on this device.
-     * This is a stub implementation that always returns false.
-     * TODO(Foundation-future): biometric implementation pending Foundation adding native biometric support
-     */
-    override fun canUseBiometric(): Boolean = false
-
-    /**
-     * Attempts biometric authentication with the given [reason] string shown
-     * to the user in the system prompt.
-     * This is a stub implementation that always returns false.
-     * TODO(Foundation-future): biometric implementation pending Foundation adding native biometric support
-     */
-    override suspend fun authenticateWithBiometric(reason: String): Boolean = false
-
-    /**
-     * Attempts to refresh the current token if expired.
-     * Returns true if a valid token is available after the call, false otherwise.
-     * TODO(Foundation-future): wire to real biometric/token-refresh flow
-     */
-    override suspend fun refreshToken(): Boolean {
-        return try {
-            refresh()
-            true
-        } catch (_: Throwable) {
+        } catch (_: Exception) {
             false
         }
+
+    override suspend fun refreshToken(): Boolean =
+        try {
+            refresh()
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
+
+    private fun apply(
+        newToken: AuthToken?,
+        newState: AuthState,
+    ) {
+        token = newToken
+        _state.value = newState
     }
 
-    /**
-     * Clears all stored credentials and transitions [state] to
-     * [AuthState.Unauthenticated].
-     */
-    override fun signOut() {
-        storage.remove(ACCESS_TOKEN_KEY)
-        storage.remove(REFRESH_TOKEN_KEY)
-        storage.remove(EXPIRES_AT_KEY)
-        _state.value = AuthState.Unauthenticated
+    private suspend fun perform(
+        config: TokenRefreshConfig,
+        refreshToken: String,
+        startedAt: Long,
+    ): AuthToken {
+        var refreshed: AuthToken? = null
+        var failure: Exception? = null
+        try {
+            val response = sendRefresh(refreshRequest(config, refreshToken))
+            if (!response.isSuccess) throw httpError(response.statusCode, response.headers, response.data)
+            refreshed = parseToken(response.data.decodeToString(), refreshToken)
+        } catch (e: CancellationException) {
+            failure = AuthError.RefreshFailed(e)
+        } catch (e: Exception) {
+            failure = e
+        }
+
+        return synchronized(lock) {
+            if (flight?.generation == startedAt) flight = null
+            if (signedOutAt > startedAt) throw AuthError.RefreshCancelled()
+            val current = token ?: throw AuthError.RefreshCancelled()
+            if (generation != startedAt) return@synchronized current
+
+            if (refreshed != null) {
+                apply(refreshed, AuthState.Authenticated(refreshed))
+                persist(refreshed)
+                return@synchronized refreshed
+            }
+            val status = (failure as? NetworkError)?.statusCode
+            if (status == 400 || status == 401) {
+                apply(null, AuthState.Unauthenticated)
+                delete()
+                throw AuthError.RefreshRejected(status)
+            }
+            _state.value = if (current.isExpired) AuthState.Expired(current) else AuthState.Authenticated(current)
+            throw failure?.let { AuthError.RefreshFailed(it) } ?: AuthError.RefreshResponseInvalid()
+        }
+    }
+
+    // A redirect could carry the refresh token to another host.
+    private suspend fun sendRefresh(request: NetworkRequest): NetworkResponse {
+        val plain = client
+        return if (plain is OkHttpNetworkClient) plain.executeWithoutRedirects(request) else plain.execute(request)
+    }
+
+    private fun refreshRequest(
+        config: TokenRefreshConfig,
+        refreshToken: String,
+    ): NetworkRequest {
+        val fields = linkedMapOf("grant_type" to "refresh_token", "refresh_token" to refreshToken)
+        config.clientId?.let { fields["client_id"] = it }
+        config.extraParameters.forEach { (k, v) -> if (k != "grant_type" && k != "refresh_token") fields[k] = v }
+        val (contentType, body) =
+            when (config.encoding) {
+                TokenRefreshEncoding.FORM ->
+                    "application/x-www-form-urlencoded" to
+                        fields.entries.joinToString("&") { (k, v) -> "${encode(k)}=${encode(v)}" }
+                TokenRefreshEncoding.JSON -> "application/json" to Json.encodeObject(fields)
+            }
+        return NetworkRequest(
+            url = config.endpoint,
+            method = NetworkMethod.POST,
+            headers = mapOf("Content-Type" to contentType, "Accept" to "application/json"),
+            body = body.toByteArray(Charsets.UTF_8),
+        )
+    }
+
+    private fun encode(value: String): String = URLEncoder.encode(value, "UTF-8")
+
+    /** Returns `null` when the body has no readable access token. */
+    private fun parseToken(
+        body: String,
+        oldRefreshToken: String,
+    ): AuthToken? {
+        val json = Json.parseObject(body) ?: return null
+        val access = (json["access_token"] as? String)?.takeIf { it.isNotEmpty() } ?: return null
+        val expiresIn =
+            when (val raw = json["expires_in"]) {
+                is Number -> raw.toDouble()
+                is String -> raw.trim().toDoubleOrNull()
+                else -> null
+            }?.takeIf { it.isFinite() }
+        val expiresAt =
+            expiresIn?.let { SyzygyTimestamp(System.currentTimeMillis() + (it * 1000).toLong()) }
+                ?: decodeJwtExpiry(access)?.let { SyzygyTimestamp(it * 1000) }
+        val refresh = (json["refresh_token"] as? String)?.takeIf { it.isNotEmpty() } ?: oldRefreshToken
+        return AuthToken(access, refresh, expiresAt)
+    }
+
+    private suspend fun load() {
+        try {
+            val access = storage.get(ACCESS_TOKEN_KEY) ?: return
+            val refresh = storage.get(REFRESH_TOKEN_KEY)
+            val expiresAt = storage.get(EXPIRES_AT_KEY)?.let { SyzygyTimestamp(it) }
+            val stored = AuthToken(access, refresh, expiresAt)
+            synchronized(lock) {
+                if (generation == 0L) {
+                    apply(stored, if (stored.isExpired) AuthState.Expired(stored) else AuthState.Authenticated(stored))
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            warn(logger, "Could not load the stored token (${e.javaClass.simpleName})")
+        }
+    }
+
+    // Called with lock held, so writes are queued in call order.
+    private fun enqueue(write: suspend () -> Unit) {
+        val previous = lastWrite
+        lastWrite =
+            scope.launch {
+                previous?.join()
+                try {
+                    write()
+                } catch (e: Exception) {
+                    warn(logger, "Could not update the stored token (${e.javaClass.simpleName})")
+                }
+            }
+    }
+
+    // The access token is written last and removed first: without it nothing is restored.
+    private fun persist(value: AuthToken) =
+        enqueue {
+            val refresh = value.refreshToken
+            if (refresh != null) storage.set(refresh, REFRESH_TOKEN_KEY) else storage.remove(REFRESH_TOKEN_KEY)
+            val expiresAt = value.expiresAt
+            if (expiresAt != null) {
+                storage.set(expiresAt.millisecondsSinceEpoch, EXPIRES_AT_KEY)
+            } else {
+                storage.remove(EXPIRES_AT_KEY)
+            }
+            storage.set(value.accessToken, ACCESS_TOKEN_KEY)
+        }
+
+    private fun delete() {
+        enqueue { storage.remove(ACCESS_TOKEN_KEY) }
+        enqueue { storage.remove(REFRESH_TOKEN_KEY) }
+        enqueue { storage.remove(EXPIRES_AT_KEY) }
     }
 }

@@ -1,4 +1,4 @@
-package com.syzygy.services.crashreporting
+package com.syzygy.services.testing
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -145,5 +145,17 @@ class CrashReporterTest {
         val output = captured.joinToString()
         assertTrue("test@example.com" !in output, "Plain-text PII must not appear in log output")
         assertTrue("<redacted>" in output, "Redaction sentinel must appear in log output")
+    }
+
+    @Test
+    fun `breadcrumb and custom key secrets are redacted in output`() {
+        val reporter = ConsoleCrashReporter()
+        val captured = mutableListOf<String>()
+        reporter.logger = { captured.add(it) }
+        reporter.leaveBreadcrumb("call", mapOf("Authorization" to "s1"))
+        reporter.setCustomKey("api_key", "s2")
+        reporter.reportCrash("crash", mapOf("refresh-token" to "s3"))
+        val output = captured.joinToString()
+        assertTrue(listOf("s1", "s2", "s3").none { it in output }, output)
     }
 }

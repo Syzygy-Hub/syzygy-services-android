@@ -1,32 +1,31 @@
 package com.syzygy.services.networking
 
-import com.syzygyhub.foundation.contracts.logging.LogEntry
-import com.syzygyhub.foundation.contracts.logging.LoggerProtocol
+import com.syzygy.services.support.SpyLogger
+import com.syzygyhub.foundation.contracts.logging.LogLevel
 import com.syzygyhub.foundation.contracts.network.NetworkMethod
 import com.syzygyhub.foundation.contracts.network.NetworkRequest
-import com.syzygyhub.foundation.contracts.network.NetworkResponse
+import com.syzygyhub.foundation.errors.SyzygyErrorCode
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
+import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
+import java.util.concurrent.TimeUnit
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
-import kotlin.test.assertNotNull
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
-
-/** Minimal in-test logger that accumulates all [LogEntry] records. */
-private class CapturingLogger : LoggerProtocol {
-    val entries = mutableListOf<LogEntry>()
-
-    override fun log(entry: LogEntry) {
-        entries.add(entry)
-    }
-}
 
 class NetworkClientTest {
     private lateinit var server: MockWebServer
@@ -36,240 +35,208 @@ class NetworkClientTest {
     fun setUp() {
         server = MockWebServer()
         server.start()
-        client = OkHttpNetworkClient(maxRetries = 1)
+        client = OkHttpNetworkClient(maxRetries = 0)
     }
 
     @AfterTest
     fun tearDown() {
+        client.close()
         server.shutdown()
     }
 
+    private fun url(path: String = "/x") = server.url(path).toString()
+
+    private fun hanging() = MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
+
     @Test
-    fun `successful GET returns 200 response with body`() =
-        runTest {
-            server.enqueue(MockResponse().setResponseCode(200).setBody("hello"))
-            val response = client.get(server.url("/test").toString())
+    fun `successful GET returns the body and headers`() =
+        runBlocking<Unit> {
+            server.enqueue(MockResponse().setBody("hello").addHeader("X-Test", "1"))
+            val response = client.get(url())
             assertEquals(200, response.statusCode)
             assertEquals("hello", response.data.decodeToString())
-            assertTrue(response.isSuccess)
+            assertEquals("1", response.headers["X-Test"])
         }
 
     @Test
-    fun `404 response throws NetworkError with notFound code`() =
-        runTest {
-            server.enqueue(MockResponse().setResponseCode(404).setBody("not found"))
-            val ex =
-                assertFailsWith<NetworkError> {
-                    client.get(server.url("/missing").toString())
-                }
-            assertEquals("not_found", ex.code.rawValue)
+    fun `non-2xx always throws with status, headers and body`() =
+        runBlocking<Unit> {
+            val expected =
+                mapOf(
+                    302 to SyzygyErrorCode("redirect_302"),
+                    401 to SyzygyErrorCode.unauthenticated,
+                    403 to SyzygyErrorCode.forbidden,
+                    404 to SyzygyErrorCode.notFound,
+                    422 to SyzygyErrorCode("client_error_422"),
+                    500 to SyzygyErrorCode("server_error_500"),
+                )
+            expected.forEach { (status, code) ->
+                server.enqueue(MockResponse().setResponseCode(status).setBody("why").addHeader("X-Id", "9"))
+                val error = assertFailsWith<NetworkError> { client.get(url("/x?token=secret")) }
+                assertEquals(code, error.code)
+                assertEquals(status, error.statusCode)
+                assertEquals("HTTP $status", error.message)
+                assertEquals("9", error.headers["X-Id"])
+                assertContentEquals("why".toByteArray(), error.body)
+            }
         }
 
     @Test
-    fun `500 response throws NetworkError with serverError code`() =
-        runTest {
-            server.enqueue(MockResponse().setResponseCode(500).setBody("oops"))
-            val ex =
-                assertFailsWith<NetworkError> {
-                    client.get(server.url("/crash").toString())
-                }
-            assertEquals("server_error", ex.code.rawValue)
+    fun `empty bodies succeed for HEAD, 204 and bodyless POST`() =
+        runBlocking<Unit> {
+            server.enqueue(MockResponse())
+            server.enqueue(MockResponse().setResponseCode(204))
+            server.enqueue(MockResponse())
+            assertEquals(0, client.execute(NetworkRequest(url(), NetworkMethod.HEAD)).data.size)
+            assertEquals(0, client.delete(url()).data.size)
+            assertEquals(0, client.execute(NetworkRequest(url(), NetworkMethod.POST)).data.size)
+            assertEquals("HEAD", server.takeRequest().method)
         }
 
     @Test
-    fun `401 response throws NetworkError with unauthenticated code`() =
-        runTest {
-            server.enqueue(MockResponse().setResponseCode(401))
-            val ex =
-                assertFailsWith<NetworkError> {
-                    client.get(server.url("/secure").toString())
-                }
-            assertEquals("unauthenticated", ex.code.rawValue)
-        }
-
-    @Test
-    fun `RequestInterceptor is invoked and can mutate headers`() =
-        runTest {
-            val interceptor =
-                object : RequestInterceptor {
-                    var wasCalled = false
-
-                    override fun intercept(request: NetworkRequest): NetworkRequest {
-                        wasCalled = true
-                        return request.copy(headers = request.headers + mapOf("X-Test" to "1"))
+    fun `timeoutSeconds covers a stalled body`() =
+        runBlocking<Unit> {
+            server.enqueue(MockResponse().setBody("x".repeat(100)).throttleBody(1, 1, TimeUnit.SECONDS))
+            val error =
+                withTimeout(5_000) {
+                    assertFailsWith<NetworkError> {
+                        client.execute(NetworkRequest(url(), NetworkMethod.GET, timeoutSeconds = 0.5))
                     }
                 }
-            val clientWithInterceptor = OkHttpNetworkClient(interceptors = listOf(interceptor), maxRetries = 1)
-            server.enqueue(MockResponse().setResponseCode(200).setBody("ok"))
-            clientWithInterceptor.get(server.url("/").toString())
-            assertTrue(interceptor.wasCalled, "Interceptor should have been called")
-            val recorded = server.takeRequest()
-            assertEquals("1", recorded.getHeader("X-Test"))
+            assertEquals(SyzygyErrorCode.timeout, error.code)
         }
 
     @Test
-    fun `POST sends body and returns response`() =
-        runTest {
-            server.enqueue(MockResponse().setResponseCode(201).setBody("created"))
-            val response = client.post(server.url("/items").toString(), """{"name":"test"}""".toByteArray())
-            assertEquals(201, response.statusCode)
-            val recorded = server.takeRequest()
-            assertEquals("POST", recorded.method)
-            assertNotNull(recorded.body)
-        }
-
-    @Test
-    fun `NetworkResponse isClientError is true for 4xx`() {
-        val response = NetworkResponse(400, ByteArray(0), emptyMap())
-        assertTrue(response.isClientError)
-    }
-
-    @Test
-    fun `NetworkResponse isServerError is true for 5xx`() {
-        val response = NetworkResponse(503, ByteArray(0), emptyMap())
-        assertTrue(response.isServerError)
-    }
-
-    // ------------------------------------------------------------------
-    // ITEM 3 — Logger tests
-    // ------------------------------------------------------------------
-
-    @Test
-    fun `logger receives request and response log entries on success`() =
-        runTest {
-            val logger = CapturingLogger()
-            val loggedClient = OkHttpNetworkClient(logger = logger, maxRetries = 1)
-            server.enqueue(MockResponse().setResponseCode(200).setBody("logged"))
-            loggedClient.get(server.url("/log-test").toString())
-            assertTrue(logger.entries.isNotEmpty(), "Logger should have recorded entries")
-            val messages = logger.entries.map { it.message }
-            assertTrue(messages.any { it.contains("request") }, "Should have a request log entry")
-            assertTrue(messages.any { it.contains("response") }, "Should have a response log entry")
-        }
-
-    @Test
-    fun `logger does not include Authorization header value in request log`() =
-        runTest {
-            val logger = CapturingLogger()
-            val loggedClient = OkHttpNetworkClient(logger = logger, maxRetries = 1)
-            server.enqueue(MockResponse().setResponseCode(200).setBody("ok"))
-            loggedClient.get(
-                server.url("/secure").toString(),
-                headers = mapOf("Authorization" to "Bearer secret-token"),
+    fun `a connection dropped mid-body throws instead of hanging`() =
+        runBlocking<Unit> {
+            server.enqueue(
+                MockResponse().setBody("x".repeat(100_000)).setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY),
             )
-            val requestEntries = logger.entries.filter { it.message.contains("request") }
-            assertTrue(requestEntries.isNotEmpty())
-            val allMetadata = requestEntries.flatMap { it.metadata.values }
-            assertTrue(
-                allMetadata.none { it.contains("secret-token") },
-                "Authorization header value must not appear in log metadata",
-            )
+            val error = withTimeout(5_000) { assertFailsWith<NetworkError> { client.get(url()) } }
+            assertEquals(SyzygyErrorCode.networkUnavailable, error.code)
         }
 
     @Test
-    fun `logger receives error entry on HTTP error`() =
-        runTest {
-            val logger = CapturingLogger()
-            val loggedClient = OkHttpNetworkClient(logger = logger, maxRetries = 1)
-            server.enqueue(MockResponse().setResponseCode(500).setBody("fail"))
-            assertFailsWith<NetworkError> {
-                loggedClient.get(server.url("/fail").toString())
-            }
-            assertTrue(logger.entries.isNotEmpty())
-            assertTrue(logger.entries.any { it.error != null || it.message.contains("error") })
-        }
-
-    // ------------------------------------------------------------------
-    // Change 8b — PATCH convenience method sends correct HTTP method and body
-    // ------------------------------------------------------------------
-
-    @Test
-    fun `PATCH sends correct HTTP method and body`() =
-        runTest {
-            server.enqueue(MockResponse().setResponseCode(200).setBody("patched"))
-            val body = """{"field":"value"}""".toByteArray()
-            val response =
-                client.execute(
-                    NetworkRequest(
-                        url = server.url("/items/1").toString(),
-                        method = NetworkMethod.PATCH,
-                        body = body,
-                        headers = mapOf("Content-Type" to "application/json"),
-                    ),
-                )
-            assertEquals(200, response.statusCode)
-            val recorded = server.takeRequest()
-            assertEquals("PATCH", recorded.method)
-            assertEquals("""{"field":"value"}""", recorded.body.readUtf8())
+    fun `cancellation is rethrown and cancels the call`() =
+        runBlocking<Unit> {
+            server.enqueue(hanging())
+            var thrown: Throwable? = null
+            val retrying = OkHttpNetworkClient(maxRetries = 3)
+            val job =
+                launch(Dispatchers.Default) {
+                    try {
+                        retrying.get(url())
+                    } catch (e: Throwable) {
+                        thrown = e
+                        throw e
+                    }
+                }
+            server.takeRequest()
+            withTimeout(2_000) { job.cancelAndJoin() }
+            assertTrue(thrown is CancellationException, "was $thrown")
+            assertEquals(1, server.requestCount)
         }
 
     @Test
-    fun `null logger produces no overhead — client works without logger`() =
-        runTest {
-            val noLogClient = OkHttpNetworkClient(logger = null, maxRetries = 1)
-            server.enqueue(MockResponse().setResponseCode(200).setBody("silent"))
-            val response = noLogClient.get(server.url("/silent").toString())
-            assertEquals(200, response.statusCode)
-        }
-
-    // ------------------------------------------------------------------
-    // ITEM 7 — close() tests for OkHttpNetworkClient
-    // ------------------------------------------------------------------
-
-    @Test
-    fun `close() causes further execute calls to throw IllegalStateException`() =
-        runTest {
-            val closeable = OkHttpNetworkClient(maxRetries = 1)
-            closeable.close()
-            assertFailsWith<IllegalStateException> {
-                closeable.get(server.url("/after-close").toString())
-            }
-        }
-
-    // ------------------------------------------------------------------
-    // dispose() alias tests (CODE FIX 2)
-    // ------------------------------------------------------------------
-
-    @Test
-    fun `dispose() causes further execute calls to throw IllegalStateException`() =
-        runTest {
-            val client = OkHttpNetworkClient(maxRetries = 1)
+    fun `execute after dispose throws cancelled and dispose is idempotent`() =
+        runBlocking<Unit> {
             client.dispose()
-            assertFailsWith<IllegalStateException> {
-                client.get(server.url("/after-dispose").toString())
-            }
+            client.dispose()
+            val error = assertFailsWith<NetworkError> { client.get(url()) }
+            assertEquals(SyzygyErrorCode.cancelled, error.code)
         }
 
     @Test
-    fun `dispose() is idempotent — calling twice does not throw`() {
-        val client = OkHttpNetworkClient(maxRetries = 1)
-        client.dispose()
-        client.dispose() // should not throw
-    }
+    fun `dispose cancels requests in flight`() =
+        runBlocking<Unit> {
+            server.enqueue(hanging())
+            val result = async(Dispatchers.Default) { runCatching { client.get(url()) } }
+            server.takeRequest()
+            client.dispose()
+            val error = withTimeout(2_000) { result.await() }.exceptionOrNull()
+            assertEquals(SyzygyErrorCode.cancelled, (error as NetworkError).code)
+        }
 
-    // ------------------------------------------------------------------
-    // MED-10: Concurrency tests — 10 concurrent execute() calls
-    // ------------------------------------------------------------------
-
-    /**
-     * Verifies that 10 concurrent coroutines calling execute() all complete
-     * without exception when the server responds successfully to each request.
-     */
     @Test
-    fun `10 concurrent execute calls all complete without exception`() =
-        runBlocking {
-            repeat(10) {
-                server.enqueue(MockResponse().setResponseCode(200).setBody("concurrent-ok"))
+    fun `an app supplied client is used and never shut down`() =
+        runBlocking<Unit> {
+            server.enqueue(MockResponse().setBody("ok"))
+            val app =
+                OkHttpClient.Builder()
+                    .addInterceptor { it.proceed(it.request().newBuilder().header("X-App", "yes").build()) }
+                    .build()
+            val wrapped = OkHttpNetworkClient(client = app)
+            wrapped.get(url())
+            wrapped.dispose()
+            assertEquals("yes", server.takeRequest().getHeader("X-App"))
+            assertFalse(app.dispatcher.executorService.isShutdown)
+        }
+
+    @Test
+    fun `request interceptor can mutate headers`() =
+        runBlocking<Unit> {
+            server.enqueue(MockResponse())
+            val intercepted =
+                OkHttpNetworkClient(
+                    interceptors =
+                        listOf(
+                            object : RequestInterceptor {
+                                override fun intercept(request: NetworkRequest) =
+                                    request.copy(headers = request.headers + ("X-Custom" to "v"))
+                            },
+                        ),
+                )
+            intercepted.get(url())
+            assertEquals("v", server.takeRequest().getHeader("X-Custom"))
+        }
+
+    @Test
+    fun `POST and PATCH send method, body and content type`() =
+        runBlocking<Unit> {
+            server.enqueue(MockResponse())
+            server.enqueue(MockResponse())
+            client.post(url(), "a=1".toByteArray(), mapOf("content-type" to "text/plain"))
+            client.patch(url(), "{}".toByteArray())
+            val post = server.takeRequest()
+            assertEquals("text/plain", post.getHeader("Content-Type"))
+            assertEquals("a=1", post.body.readUtf8())
+            val patch = server.takeRequest()
+            assertEquals("PATCH", patch.method)
+            assertEquals("application/json", patch.getHeader("Content-Type"))
+        }
+
+    @Test
+    fun `invalid requests throw without echoing the value`() =
+        runBlocking<Unit> {
+            val badHeader = assertFailsWith<NetworkError> { client.get(url(), mapOf("X-Api-Key" to "s3cret\n")) }
+            val badUrl = assertFailsWith<NetworkError> { client.get("not a url s3cret") }
+            listOf(badHeader, badUrl).forEach { assertFalse("s3cret" in it.stackTraceToString()) }
+        }
+
+    @Test
+    fun `logs redact secrets in headers and URLs and never include bodies`() =
+        runBlocking<Unit> {
+            server.enqueue(MockResponse().setBody("response-body"))
+            server.enqueue(MockResponse().setResponseCode(500).setBody("error-body"))
+            val logger = SpyLogger()
+            val logged = OkHttpNetworkClient(maxRetries = 0, logger = logger)
+            val headers = mapOf("Authorization" to "Bearer s1", "X-API-Key" to "s2", "Cookie" to "s3", "Accept" to "text/x")
+            logged.post(url("/x?access_token=s4&page=2"), "request-body".toByteArray(), headers)
+            assertFailsWith<NetworkError> { logged.get(url("/x?email=s5")) }
+
+            val output = logger.dump()
+            listOf("s1", "s2", "s3", "s4", "s5", "request-body", "response-body", "error-body").forEach {
+                assertFalse(it in output, "$it leaked: $output")
             }
-            val concurrentClient = OkHttpNetworkClient(maxRetries = 1)
-            val results =
-                (1..10)
-                    .map {
-                        async {
-                            concurrentClient.get(server.url("/concurrent").toString())
-                        }
-                    }.awaitAll()
-            assertTrue(results.all { it.isSuccess }, "All 10 concurrent responses should be successful")
-            assertTrue(results.size == 10, "All 10 requests must complete")
+            assertTrue("page=2" in output && "text/x" in output)
+            assertTrue(logger.entries.any { it.level == LogLevel.ERROR })
+        }
+
+    @Test
+    fun `10 concurrent execute calls all complete`() =
+        runBlocking<Unit> {
+            repeat(10) { server.enqueue(MockResponse().setBody("ok")) }
+            val responses = (1..10).map { async(Dispatchers.Default) { client.get(url()) } }.awaitAll()
+            assertTrue(responses.all { it.statusCode == 200 })
         }
 }

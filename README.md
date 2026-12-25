@@ -1,4 +1,4 @@
-[![Android](https://img.shields.io/badge/Android-Kotlin-3DDC84?style=flat)](https://developer.android.com) [![Kotlin](https://img.shields.io/badge/Kotlin-1.9%2B-7F52FF?logo=kotlin&logoColor=white&style=flat)](https://kotlinlang.org) [![CI](https://img.shields.io/github/actions/workflow/status/Syzygy-Hub/syzygy-services-android/ci.yml?label=ci&style=flat)](https://github.com/Syzygy-Hub/syzygy-services-android/actions/workflows/ci.yml) [![Version](https://img.shields.io/badge/version-3.0.0-D85A30?style=flat)](https://github.com/Syzygy-Hub/syzygy-services-android/releases) [![License](https://img.shields.io/badge/License-MIT-green?style=flat)](LICENSE)
+[![Android](https://img.shields.io/badge/Android-Kotlin-3DDC84?style=flat)](https://developer.android.com) [![Kotlin](https://img.shields.io/badge/Kotlin-2.1%2B-7F52FF?logo=kotlin&logoColor=white&style=flat)](https://kotlinlang.org) [![CI](https://img.shields.io/github/actions/workflow/status/Syzygy-Hub/syzygy-services-android/ci.yml?label=ci&style=flat)](https://github.com/Syzygy-Hub/syzygy-services-android/actions/workflows/ci.yml) [![Version](https://img.shields.io/badge/version-3.5.0-D85A30?style=flat)](https://github.com/Syzygy-Hub/syzygy-services-android/releases) [![License](https://img.shields.io/badge/License-MIT-green?style=flat)](LICENSE)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Syzygy-Hub/.github/main/brand/assets/banners/syzygy-banner-dark-1200.png">
@@ -11,18 +11,20 @@ Concrete I/O service implementations for the Syzygy Android ecosystem — networ
 
 ## Modules
 
+All packages start with `com.syzygy.services`.
+
 | Module | Package | Interface | Implementation |
 |--------|---------|-----------|----------------|
-| Networking | `com.syzygy.services.networking` | `NetworkClientProtocol` | `OkHttpNetworkClient` |
-| Persistence | `com.syzygy.services.persistence` | `StorageProvider` | `SharedPreferencesStorageProvider` |
-| Auth | `com.syzygy.services.auth` | `AuthProvider` | `JWTAuthProvider` |
-| File Management | `com.syzygy.services.filemanagement` | `FileProvider` | `JavaFileProvider` |
-| Push Notifications | `com.syzygy.services.pushnotifications` | `PushProvider` | `StubPushProvider` |
-| Device Services | `com.syzygy.services.deviceservices` | `DeviceProvider` | `BuildDeviceProvider` |
-| Remote Config | `com.syzygy.services.remoteconfig` | `RemoteConfigProvider` | `NetworkRemoteConfigProvider` |
-| Analytics | `com.syzygy.services.analytics` | `AnalyticsProvider` | `ConsoleAnalyticsProvider` |
-| Crash Reporting | `com.syzygy.services.crashreporting` | `CrashReporter` | `ConsoleCrashReporter` |
-| WebSocket | `com.syzygy.services.websocket` | `WebSocketProvider` | `OkHttpWebSocketProvider` |
+| Networking | `networking` | `NetworkClientProtocol` | `OkHttpNetworkClient`, `AuthenticatedNetworkClient` |
+| Persistence | `persistence` | `StorageProvider` | `SecureStorageProvider`, `SharedPreferencesStorageProvider` |
+| Auth | `auth` | `AuthProvider`, `BiometricAuthenticator` | `JWTAuthProvider`, `AndroidBiometricAuthenticator` |
+| File Management | `filemanagement` | `FileProvider` | `JavaFileProvider` |
+| Push Notifications | `pushnotifications` | `PushProvider`, `PushAdapter` | `DefaultPushProvider` |
+| Device Services | `deviceservices` | `DeviceProvider` | `AndroidDeviceProvider` |
+| Remote Config | `remoteconfig` | `RemoteConfigProvider` | `NetworkRemoteConfigProvider` |
+| WebSocket | `websocket` | `WebSocketProvider` (Foundation) | `OkHttpWebSocketProvider` |
+| Crash Reporting | `crashreporting` | `CrashReporter` | your own |
+| Testing | `testing` | | `InMemoryStorageProvider`, `ConsoleAnalyticsProvider`, `ConsoleCrashReporter`, `StubPushProvider`, `StubPushAdapter` |
 
 ## Installation
 
@@ -32,98 +34,232 @@ Concrete I/O service implementations for the Syzygy Android ecosystem — networ
 maven { url = uri("https://jitpack.io") }
 ```
 
-**Step 2:** Add the dependency to `build.gradle.kts`:
+**Step 2:** Add the dependency to your Android module's `build.gradle.kts`:
 
 ```kotlin
-implementation("com.github.Syzygy-Hub:syzygy-services-android:3.0.0")
+implementation("com.github.Syzygy-Hub:syzygy-services-android:3.5.0")
 ```
 
 ## Requirements
 
-- Android API 26+
-- Kotlin 2.0+
+- An Android project (the artifact is an AAR), `minSdk` 26+
+- Kotlin 2.1+
 - JDK 17+
 
 ## Dependencies
 
-- `syzygy-foundation-android` 3.0.0
+- `syzygy-foundation-android` 3.5.0
+- `kotlinx-coroutines-core` 1.9.0
+- OkHttp 4.12.0
 
-## Ecosystem
+## Auth and token refresh
 
-`syzygy-services-android` is the I/O layer of the Syzygy Android ecosystem. It depends exclusively on `syzygy-foundation-android` and is consumed by higher-level layers. Each module defines its own protocol (interface) alongside its concrete implementation, enabling easy substitution in tests and production.
-
-## Push Notifications
-
-The `com.syzygy.services.pushnotifications` module provides a pure-JVM `PushProvider` interface and `StubPushProvider` for testing. Real Firebase Cloud Messaging (FCM) integration lives in the consuming Android **app** module, not this library, so the library remains testable without Android instrumentation.
-
-### FCM Integration Steps
-
-**1. Add the dependency** to your **app** module's `build.gradle.kts`:
 ```kotlin
-implementation("com.google.firebase:firebase-messaging:23.x.x")
+val auth = JWTAuthProvider(
+    context,
+    TokenRefreshConfig(
+        endpoint = "https://auth.example.com/oauth/token",
+        clientId = "my-app",
+        encoding = TokenRefreshEncoding.FORM,
+    ),
+)
+
+scope.launch {
+    auth.restore() // state now reflects the stored token
+    auth.authenticate(AuthToken(accessToken = "...", refreshToken = "..."))
+    auth.awaitPendingWrites()
+}
 ```
 
-**2. Declare the service** in `AndroidManifest.xml`:
+`refresh()` posts `grant_type=refresh_token` and never follows a redirect. Only HTTP 400 or 401 signs the user out; network errors, timeouts, other statuses and unreadable responses keep the token. It throws `AuthError`.
+
+## Calling your API
+
+```kotlin
+val api = AuthenticatedNetworkClient(
+    base = OkHttpNetworkClient(),
+    auth = auth,
+    allowedHosts = listOf("api.example.com", "*.internal.example.com"),
+)
+
+scope.launch {
+    val response = api.execute(NetworkRequest("https://api.example.com/me", NetworkMethod.GET))
+}
+```
+
+The token is sent only over `https` to an allowed host. `*.example.com` matches subdomains, not `example.com` itself.
+
+GET, HEAD, PUT, DELETE and requests with an `Idempotency-Key` header are retried (`maxRetries`, default 3) on transport errors and 408, 429, 500, 502, 503, 504. Any final non-2xx throws `NetworkError` with `statusCode`, `headers` and `body`. A redirect that is not followed has code `redirect_<status>`. `timeoutSeconds` limits each attempt, including reading the body.
+
+## Certificate pinning
+
+Pass your own `OkHttpClient`. It is never shut down by this library.
+
+```kotlin
+val pinned = OkHttpClient.Builder()
+    .certificatePinner(
+        CertificatePinner.Builder()
+            .add("api.example.com", "sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+            .add("api.example.com", "sha256/BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=") // backup pin
+            .build(),
+    )
+    .build()
+
+val http = OkHttpNetworkClient(client = pinned)
+val socket = OkHttpWebSocketProvider(client = pinned)
+val refreshClient = OkHttpNetworkClient(
+    maxRetries = 0,
+    client = pinned,
+)
+// Pass refreshClient to JWTAuthProvider(context, config, refreshClient).
+```
+
+## Secure storage
+
+`SecureStorageProvider` encrypts with AES-256-GCM using an Android Keystore key and keeps the ciphertext in the `com.syzygy.services.secure` preferences file. The key is never backed up, so exclude the file from backup and device transfer.
+
+`res/xml/backup_rules.xml` (Android 11 and lower):
+
 ```xml
-<service
-    android:name=".MyFirebaseMessagingService"
-    android:exported="false">
-  <intent-filter>
-    <action android:name="com.google.firebase.MESSAGING_EVENT" />
-  </intent-filter>
-</service>
+<full-backup-content>
+    <exclude domain="sharedpref" path="com.syzygy.services.secure.xml" />
+</full-backup-content>
 ```
 
-**3. Implement `FirebaseMessagingService`**:
+`res/xml/data_extraction_rules.xml` (Android 12+):
+
+```xml
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="com.syzygy.services.secure.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="com.syzygy.services.secure.xml" />
+    </device-transfer>
+</data-extraction-rules>
+```
+
+Reference them on `<application>` with `android:fullBackupContent` and `android:dataExtractionRules`.
+
+## Biometrics
+
 ```kotlin
-class MyFirebaseMessagingService : FirebaseMessagingService() {
-    override fun onNewToken(token: String) {
-        pushProvider.registerToken(token)
+scope.launch {
+    if (auth.canUseBiometric() && auth.authenticateWithBiometric("Unlock your account")) {
+        // unlocked
     }
+}
+```
+
+The system prompt needs API 28+. The library manifest declares `USE_BIOMETRIC` (and `USE_FINGERPRINT` up to API 28). This is a presence check; it does not unlock the storage key.
+
+## WebSocket
+
+```kotlin
+val socket = OkHttpWebSocketProvider(headerProvider = { mapOf("Authorization" to "Bearer ...") })
+
+scope.launch {
+    launch {
+        socket.messages.collect { message ->
+            when (message) {
+                is WebSocketMessage.Text -> println(message.text)
+                is WebSocketMessage.Binary -> println(message.data.size)
+            }
+        }
+    }
+    socket.connect("wss://api.example.com/socket")
+    socket.sendText("hello")
+}
+```
+
+After an unexpected drop it reconnects up to 3 times. `disconnect()` stops that; `messages` completes only on `dispose()`. Protocol pings go out every 30 s (`pingIntervalSeconds = 0` turns them off).
+
+## Push notifications
+
+The library has no push vendor dependency and does not declare `POST_NOTIFICATIONS`. Your app supplies a `PushAdapter` and forwards messages.
+
+### FCM hookup
+
+**1.** In your **app** module add Firebase Messaging and declare `<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />`.
+
+**2.** Implement the adapter:
+
+```kotlin
+class FcmPushAdapter(private val askPermission: suspend () -> Boolean) : PushAdapter {
+    // askPermission: request POST_NOTIFICATIONS from your Activity (Android 13+).
+    override suspend fun requestPermission(): Boolean = askPermission()
+
+    override suspend fun fetchToken(): String? = suspendCoroutine { continuation ->
+        FirebaseMessaging.getInstance().token.addOnCompleteListener { task ->
+            continuation.resume(if (task.isSuccessful) task.result else null)
+        }
+    }
+}
+
+object Push {
+    lateinit var provider: PushProvider // = DefaultPushProvider(FcmPushAdapter { ... })
+}
+```
+
+**3.** Forward tokens and messages (declare the service in your manifest):
+
+```kotlin
+class MyMessagingService : FirebaseMessagingService() {
+    override fun onNewToken(token: String) = Push.provider.registerToken(token)
 
     override fun onMessageReceived(message: RemoteMessage) {
-        val json = buildString {
-            append("{")
-            message.notification?.let {
-                append(""""title":"${it.title}","body":"${it.body}",""")
-            }
-            message.data.entries.joinTo(this) { (k, v) -> """"$k":"$v"""" }
-            append("}")
-        }
-        val payload = pushProvider.handlePayload(json)
-        // Show a notification using NotificationCompat.Builder.
+        Push.provider.handleNotification(
+            mapOf(
+                "notification" to mapOf(
+                    "title" to message.notification?.title,
+                    "body" to message.notification?.body,
+                ),
+                "data" to message.data,
+            ),
+        )
     }
 }
 ```
 
-**4. Request `POST_NOTIFICATIONS` permission** (Android 13+):
-```kotlin
-ActivityCompat.requestPermissions(
-    activity,
-    arrayOf(Manifest.permission.POST_NOTIFICATIONS),
-    REQUEST_CODE,
-)
-```
+**4.** Forward taps from your launcher Activity (`onCreate` and `onNewIntent`):
 
-**5. Retrieve the initial token** on first launch:
 ```kotlin
-FirebaseMessaging.getInstance().token.addOnCompleteListener { task ->
-    if (task.isSuccessful) pushProvider.registerToken(task.result)
+fun forwardTap(intent: Intent) {
+    val extras = intent.extras ?: return
+    if (!extras.containsKey("google.message_id")) return
+    @Suppress("DEPRECATION")
+    Push.provider.handleNotificationTap(extras.keySet().associateWith { extras.get(it) })
 }
 ```
 
-### Payload Factory Helpers
+Pass storage to keep the device token across launches: `DefaultPushProvider(adapter, SecureStorageProvider(context))`, then `restore()` before reading `deviceToken`.
 
-`NotificationPayload` provides two factory helpers:
+`payload.route` is the first non-empty of `data.route`, `data.deeplink`, `data.url`. A tap that arrives before any listener is delivered to the first one:
 
-- **`NotificationPayload.build { ... }`** — DSL builder for constructing payloads in tests or app code:
-  ```kotlin
-  val payload = NotificationPayload.build(title = "Alert", body = "Server down") {
-      data("severity", "critical")
-  }
-  ```
-- **`NotificationPayload.fromJson(json)`** — parses a flat JSON string (e.g. serialised from `RemoteMessage.data`) into a `NotificationPayload`.
+```kotlin
+val subscription = Push.provider.addTapListener { payload -> println(payload.route) }
+subscription.unsubscribe()
+```
+
+## Device, config and storage
+
+```kotlin
+val device = AndroidDeviceProvider(context) // appVersion is your app's version
+val storage = SharedPreferencesStorageProvider(context) // non-sensitive values only
+val config = NetworkRemoteConfigProvider(
+    networkClient = OkHttpNetworkClient(),
+    configUrl = "https://api.example.com/config",
+    defaults = mapOf("max_items" to 20, "new_home" to false),
+)
+
+scope.launch {
+    storage.set("dark", StorageKey.string("theme"))
+    config.fetch()
+    val maxItems = config.getInt("max_items") // JSON whole numbers only; "20" is not converted
+    // Keys the server no longer sends fall back to their defaults.
+}
+```
 
 ## License
 
-MIT
+MIT © [Ayush Kumar Sethi](https://github.com/aks5686). See [LICENSE](LICENSE).

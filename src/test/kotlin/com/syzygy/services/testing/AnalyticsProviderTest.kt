@@ -1,6 +1,7 @@
-package com.syzygy.services.analytics
+package com.syzygy.services.testing
 
 import com.syzygyhub.foundation.contracts.analytics.AnalyticsEvent
+import com.syzygyhub.foundation.contracts.analytics.AnalyticsValue
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
@@ -11,7 +12,7 @@ class AnalyticsProviderTest {
     @Test
     fun `track event does not throw`() {
         val provider = ConsoleAnalyticsProvider()
-        provider.track(AnalyticsEvent("user.signed_in", mapOf("method" to "email")))
+        provider.track(AnalyticsEvent("user.signed_in", mapOf("method" to AnalyticsValue.of("email"))))
     }
 
     @Test
@@ -31,56 +32,46 @@ class AnalyticsProviderTest {
     @Test
     fun `identify stores userId and traits`() {
         val provider = ConsoleAnalyticsProvider()
-        provider.identify("user-42", mapOf("plan" to "pro"))
+        provider.identify("user-42", mapOf("plan" to AnalyticsValue.of("pro")))
         assertEquals("user-42", provider.getCurrentUserId())
-        assertEquals("pro", provider.getUserProperties()["plan"])
+        assertEquals(AnalyticsValue.of("pro"), provider.getUserProperties()["plan"])
     }
 
     @Test
     fun `reset clears userId and traits`() {
         val provider = ConsoleAnalyticsProvider()
-        provider.identify("user-1", mapOf("foo" to "bar"))
+        provider.identify("user-1", mapOf("foo" to AnalyticsValue.of("bar")))
         provider.reset()
         assertNull(provider.getCurrentUserId())
         assertTrue(provider.getUserProperties().isEmpty())
     }
 
     @Test
-    fun `trackScreen produces screen viewed event with correct properties`() {
-        val provider = ConsoleAnalyticsProvider()
-        // trackScreen delegates to track internally; we verify it doesn't throw
-        // and we verify the event name/properties via a capturing subclass workaround
-        // (ConsoleAnalyticsProvider is final — test via a wrapper)
-        val captured = mutableListOf<AnalyticsEvent>()
-        val wrapper =
-            object : com.syzygyhub.foundation.contracts.analytics.AnalyticsProvider {
-                override fun track(event: AnalyticsEvent) {
-                    captured.add(event)
-                }
+    fun `trackScreen prints screen viewed with its properties`() {
+        val captured = mutableListOf<String>()
+        val provider = ConsoleAnalyticsProvider(debugLogging = true, output = { captured.add(it) })
+        provider.trackScreen("HomeScreen", mapOf("source" to AnalyticsValue.of("deeplink")))
+        val line = captured.single()
+        assertTrue("screen.viewed" in line && "HomeScreen" in line && "deeplink" in line, line)
+    }
 
-                override fun identify(
-                    userId: String,
-                    traits: Map<String, String>,
-                ) {}
-
-                override fun reset() {}
-            }
-        wrapper.track(AnalyticsEvent("screen.viewed", mapOf("screen_name" to "HomeScreen", "source" to "deeplink")))
-        assertEquals(1, captured.size)
-        assertEquals("screen.viewed", captured[0].name)
-        assertEquals("HomeScreen", captured[0].properties["screen_name"])
-        assertEquals("deeplink", captured[0].properties["source"])
-        // Also verify the real provider doesn't throw
-        provider.trackScreen("HomeScreen", mapOf("source" to "deeplink"))
+    @Test
+    fun `nothing is printed unless debug logging is on`() {
+        val captured = mutableListOf<String>()
+        val provider = ConsoleAnalyticsProvider(output = { captured.add(it) })
+        provider.track(AnalyticsEvent("e"))
+        provider.identify("u", emptyMap())
+        provider.reset()
+        assertTrue(captured.isEmpty())
     }
 
     @Test
     fun `getUserProperties returns traits set by identify`() {
         val provider = ConsoleAnalyticsProvider()
-        provider.identify("u1", mapOf("tier" to "gold", "region" to "us"))
+        provider.identify("u1", mapOf("tier" to AnalyticsValue.of("gold"), "region" to AnalyticsValue.of("us")))
         val props = provider.getUserProperties()
-        assertEquals("gold", props["tier"])
-        assertEquals("us", props["region"])
+        assertEquals(AnalyticsValue.of("gold"), props["tier"])
+        assertEquals(AnalyticsValue.of("us"), props["region"])
     }
 
     // ------------------------------------------------------------------
@@ -118,11 +109,11 @@ class AnalyticsProviderTest {
 
     @Test
     fun `identify does not log userId in plain text`() {
-        val provider = ConsoleAnalyticsProvider()
         val captured = mutableListOf<String>()
-        provider.logger = { captured.add(it) }
+        val provider = ConsoleAnalyticsProvider(debugLogging = true, output = { captured.add(it) })
 
-        provider.identify("test@example.com", mapOf("email" to "test@example.com"))
+        provider.identify("test@example.com", mapOf("email" to AnalyticsValue.of("test@example.com")))
+        provider.track(AnalyticsEvent("e", mapOf("user_id" to AnalyticsValue.of("test@example.com"))))
 
         val output = captured.joinToString()
         assertTrue("test@example.com" !in output, "Plain-text PII must not appear in log output")

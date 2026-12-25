@@ -1,301 +1,452 @@
 package com.syzygy.services.auth
 
-import com.syzygy.services.networking.OkHttpNetworkClient
+import com.syzygy.services.support.SpyLogger
+import com.syzygy.services.testing.InMemoryStorageProvider
 import com.syzygyhub.foundation.contracts.auth.AuthState
 import com.syzygyhub.foundation.contracts.auth.AuthToken
+import com.syzygyhub.foundation.contracts.storage.StorageKey
+import com.syzygyhub.foundation.contracts.storage.StorageProvider
+import com.syzygyhub.foundation.errors.SyzygyErrorCode
 import com.syzygyhub.foundation.primitives.time.SyzygyTimestamp
-import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
+import java.util.Base64
+import java.util.concurrent.TimeUnit
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
+private val ACCESS = StorageKey.string("auth.access_token")
+private val REFRESH = StorageKey.string("auth.refresh_token")
+private val EXPIRES = StorageKey.long("auth.expires_at")
+
+private fun past() = SyzygyTimestamp(System.currentTimeMillis() - 60_000)
+
+private fun future() = SyzygyTimestamp(System.currentTimeMillis() + 3_600_000)
+
+private fun jwt(payload: String): String {
+    val encoder = Base64.getUrlEncoder().withoutPadding()
+    return "${encoder.encodeToString("{}".toByteArray())}.${encoder.encodeToString(payload.toByteArray())}.sig"
+}
+
 class AuthProviderTest {
-    private lateinit var mockServer: MockWebServer
+    private lateinit var server: MockWebServer
+    private val storage = InMemoryStorageProvider()
 
     @BeforeTest
-    fun setUpServer() {
-        mockServer = MockWebServer()
-        mockServer.start()
+    fun setUp() {
+        server = MockWebServer()
+        server.start()
     }
 
     @AfterTest
-    fun tearDownServer() {
-        mockServer.shutdown()
+    fun tearDown() {
+        server.shutdown()
     }
 
-    @Test
-    fun `initial state is Unauthenticated`() {
-        val provider = JWTAuthProvider()
-        assertIs<AuthState.Unauthenticated>(provider.state.value)
-    }
+    private fun config(
+        encoding: TokenRefreshEncoding = TokenRefreshEncoding.FORM,
+        clientId: String? = null,
+        extra: Map<String, String> = emptyMap(),
+    ) = TokenRefreshConfig(server.url("/token").toString(), clientId, extra, encoding)
+
+    private fun provider(
+        store: StorageProvider = storage,
+        config: TokenRefreshConfig? = config(),
+    ) = JWTAuthProvider(store, config)
+
+    private fun body(json: String) = MockResponse().setBody(json)
+
+    private suspend fun signedIn(
+        expiresAt: SyzygyTimestamp? = future(),
+        config: TokenRefreshConfig = config(),
+    ): JWTAuthProvider =
+        provider(config = config).also {
+            it.restore()
+            it.authenticate(AuthToken("a1", "r1", expiresAt))
+            it.awaitPendingWrites()
+        }
 
     @Test
-    fun `authenticate transitions state to Authenticated`() {
-        val provider = JWTAuthProvider()
-        val token = AuthToken(accessToken = "tok123")
-        provider.authenticate(token)
-        val state = provider.state.value
-        assertIs<AuthState.Authenticated>(state)
-        assertEquals("tok123", state.authToken.accessToken)
-    }
+    fun `refresh posts a form and keeps the old refresh token`() =
+        runBlocking<Unit> {
+            server.enqueue(body("""{"access_token":"a2","expires_in":"3600"}"""))
+            val auth = signedIn()
+
+            val token = auth.refresh()
+
+            val request = server.takeRequest()
+            assertEquals("POST", request.method)
+            assertEquals("application/x-www-form-urlencoded", request.getHeader("Content-Type"))
+            assertEquals("grant_type=refresh_token&refresh_token=r1", request.body.readUtf8())
+            assertEquals("a2", token.accessToken)
+            assertEquals("r1", token.refreshToken)
+            assertNotNull(token.expiresAt)
+            auth.awaitPendingWrites()
+            assertEquals("a2", storage.get(ACCESS))
+            assertEquals("r1", storage.get(REFRESH))
+            assertEquals(token.expiresAt?.millisecondsSinceEpoch, storage.get(EXPIRES))
+            assertIs<AuthState.Authenticated>(auth.state.value)
+        }
 
     @Test
-    fun `signOut clears token and transitions to Unauthenticated`() {
-        val provider = JWTAuthProvider()
-        provider.authenticate(AuthToken("tok"))
-        provider.signOut()
-        assertIs<AuthState.Unauthenticated>(provider.state.value)
-    }
+    fun `form body carries client id and extras and escapes values`() =
+        runBlocking<Unit> {
+            server.enqueue(body("""{"access_token":"a2","refresh_token":"r2","expires_in":60}"""))
+            val auth = signedIn(config = config(clientId = "app", extra = mapOf("scope" to "a b&c", "grant_type" to "x")))
+
+            assertEquals("r2", auth.refresh().refreshToken)
+
+            assertEquals(
+                "grant_type=refresh_token&refresh_token=r1&client_id=app&scope=a+b%26c",
+                server.takeRequest().body.readUtf8(),
+            )
+        }
 
     @Test
-    fun `token with past expiry is detected as expired on restore`() {
-        val expiredTime = SyzygyTimestamp(System.currentTimeMillis() - 10_000)
-        val token = AuthToken("tok", expiresAt = expiredTime)
-        assertTrue(token.isExpired)
-    }
+    fun `json encoding sends the same fields`() =
+        runBlocking<Unit> {
+            server.enqueue(body("""{"access_token":"a2"}"""))
+            val auth = signedIn(config = config(TokenRefreshEncoding.JSON, clientId = "app"))
+
+            auth.refresh()
+
+            val request = server.takeRequest()
+            assertEquals("application/json", request.getHeader("Content-Type"))
+            val sent = org.json.JSONObject(request.body.readUtf8())
+            assertEquals(setOf("grant_type", "refresh_token", "client_id"), sent.keys().asSequence().toSet())
+            assertEquals("r1", sent.getString("refresh_token"))
+        }
 
     @Test
-    fun `token with future expiry is not expired`() {
-        val futureTime = SyzygyTimestamp(System.currentTimeMillis() + 10_000)
-        val token = AuthToken("tok", expiresAt = futureTime)
-        assertFalse(token.isExpired)
-    }
+    fun `refresh rejected with 400 or 401 deletes the token`() =
+        runBlocking<Unit> {
+            listOf(400, 401).forEach { status ->
+                server.enqueue(MockResponse().setResponseCode(status))
+                val auth = signedIn()
 
-    @Test
-    fun `decodeJwtExpiry parses exp claim from valid JWT`() {
-        // Header.Payload.Signature where payload = {"exp":9999999999}
-        val payload =
-            java.util.Base64
-                .getUrlEncoder()
-                .withoutPadding()
-                .encodeToString("""{"exp":9999999999}""".toByteArray())
-        val jwt = "header.$payload.sig"
-        val exp = decodeJwtExpiry(jwt)
-        assertNotNull(exp)
-        assertEquals(9999999999L, exp)
-    }
+                val error = assertFailsWith<AuthError.RefreshRejected> { auth.refresh() }
 
-    @Test
-    fun `decodeJwtExpiry returns null for malformed JWT`() {
-        assertNull(decodeJwtExpiry("not.a.jwt.with.five.parts.wrong"))
-        assertNull(decodeJwtExpiry("justonepart"))
-    }
-
-    @Test
-    fun `refresh throws when no refresh token`() =
-        runTest {
-            val provider = JWTAuthProvider()
-            provider.authenticate(AuthToken("tok")) // no refreshToken
-            try {
-                provider.refresh()
-            } catch (e: AuthError.RefreshNotImplemented) {
-                // Expected
-            } catch (e: AuthError.NoRefreshToken) {
-                // Also acceptable
+                assertEquals(status, error.statusCode)
+                assertIs<AuthState.Unauthenticated>(auth.state.value)
+                auth.awaitPendingWrites()
+                assertNull(storage.get(ACCESS))
+                assertNull(storage.get(REFRESH))
+                assertNull(storage.get(EXPIRES))
             }
         }
 
     @Test
-    fun `state flow emits Authenticated then Unauthenticated`() {
-        val provider = JWTAuthProvider()
-        provider.authenticate(AuthToken("a"))
-        assertEquals(true, provider.state.value.isAuthenticated)
-        provider.signOut()
-        assertEquals(false, provider.state.value.isAuthenticated)
-    }
+    fun `server errors and other statuses keep the token`() =
+        runBlocking<Unit> {
+            listOf(302, 403, 408, 429, 500, 503).forEach { status ->
+                server.enqueue(MockResponse().setResponseCode(status).setBody("""{"access_token":"no"}"""))
+                val auth = signedIn()
 
-    // ------------------------------------------------------------------
-    // Real token-refresh flow tests (ITEM 2)
-    // ------------------------------------------------------------------
+                assertFailsWith<AuthError.RefreshFailed> { auth.refresh() }
+
+                assertEquals("a1", assertIs<AuthState.Authenticated>(auth.state.value).authToken.accessToken)
+                assertEquals("a1", storage.get(ACCESS))
+            }
+            assertEquals(6, server.requestCount)
+        }
 
     @Test
-    fun `refresh throws RefreshNotImplemented when no networkClient provided`() =
-        runTest {
-            val provider = JWTAuthProvider()
-            provider.authenticate(AuthToken("tok", refreshToken = "ref"))
-            try {
-                provider.refresh()
-            } catch (e: AuthError.RefreshNotImplemented) {
-                // Expected when networkClient is null
-                return@runTest
-            } catch (e: AuthError) {
-                // Any AuthError subtype is acceptable here
-                return@runTest
+    fun `refresh never follows a redirect, even with the app's own client`() =
+        runBlocking<Unit> {
+            val other = MockWebServer()
+            other.start()
+            val following = com.syzygy.services.networking.OkHttpNetworkClient(client = okhttp3.OkHttpClient())
+            listOf(null, following).forEach { refreshClient ->
+                listOf(302, 307, 308).forEach { status ->
+                    server.enqueue(
+                        MockResponse().setResponseCode(status).addHeader("Location", other.url("/steal").toString()),
+                    )
+                    val auth = JWTAuthProvider(storage, config(), refreshClient)
+                    auth.restore()
+                    auth.authenticate(AuthToken("a1", "r1", future()))
+
+                    val error = assertFailsWith<AuthError.RefreshFailed> { auth.refresh() }
+
+                    assertEquals("redirect_$status", error.code.rawValue)
+                    assertIs<AuthState.Authenticated>(auth.state.value)
+                    auth.awaitPendingWrites()
+                    assertEquals("r1", storage.get(REFRESH))
+                }
+            }
+            assertEquals(0, other.requestCount)
+            other.shutdown()
+        }
+
+    @Test
+    fun `offline with an expired token leaves it expired and stored`() =
+        runBlocking<Unit> {
+            server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))
+            val auth = signedIn(expiresAt = past())
+
+            val error = assertFailsWith<AuthError.RefreshFailed> { auth.refresh() }
+
+            assertEquals(SyzygyErrorCode.networkUnavailable, error.code)
+            assertIs<AuthState.Expired>(auth.state.value)
+            assertEquals("r1", storage.get(REFRESH))
+        }
+
+    @Test
+    fun `an unreadable 2xx body keeps the token`() =
+        runBlocking<Unit> {
+            listOf("<html>", """{"token":"x"}""", "", "[]").forEach {
+                server.enqueue(body(it))
+                val auth = signedIn()
+                assertFailsWith<AuthError.RefreshResponseInvalid> { auth.refresh() }
+                assertIs<AuthState.Authenticated>(auth.state.value)
+                assertEquals("a1", storage.get(ACCESS))
             }
         }
 
     @Test
-    fun `refresh throws RefreshUrlNotConfigured when refreshUrl is blank`() =
-        runTest {
-            val client = OkHttpNetworkClient(maxRetries = 1)
-            val provider = JWTAuthProvider(networkClient = client, refreshUrl = "")
-            provider.authenticate(AuthToken("tok", refreshToken = "ref"))
-            try {
-                provider.refresh()
-            } catch (e: AuthError.RefreshUrlNotConfigured) {
-                return@runTest
-            } catch (e: AuthError) {
-                // Another auth error is still acceptable
-                return@runTest
-            }
+    fun `concurrent refreshes share one request`() =
+        runBlocking<Unit> {
+            server.enqueue(body("""{"access_token":"a2"}""").setBodyDelay(200, TimeUnit.MILLISECONDS))
+            val auth = signedIn()
+
+            val first = async(Dispatchers.Default) { auth.refresh() }
+            val second = async(Dispatchers.Default) { auth.refresh() }
+
+            assertEquals(first.await(), second.await())
+            assertEquals(1, server.requestCount)
         }
 
     @Test
-    fun `refresh succeeds and updates stored token when server returns new access token`() =
-        runTest {
-            val refreshBody = """{"access_token":"new-access","refresh_token":"new-refresh","expires_in":"3600"}"""
-            mockServer.enqueue(MockResponse().setResponseCode(200).setBody(refreshBody))
-            val client = OkHttpNetworkClient(maxRetries = 1)
-            val provider =
-                JWTAuthProvider(
-                    networkClient = client,
-                    refreshUrl = mockServer.url("/refresh").toString(),
-                )
-            provider.authenticate(AuthToken("old-access", refreshToken = "old-refresh"))
+    fun `cancelling one caller does not cancel the shared refresh`() =
+        runBlocking<Unit> {
+            server.enqueue(body("""{"access_token":"a2"}""").setBodyDelay(200, TimeUnit.MILLISECONDS))
+            val auth = signedIn()
 
-            val newToken = provider.refresh()
+            val cancelled = launch(Dispatchers.Default) { auth.refresh() }
+            server.takeRequest()
+            cancelled.cancel()
 
-            assertEquals("new-access", newToken.accessToken)
-            assertEquals("new-refresh", newToken.refreshToken)
-            val state = provider.state.value
-            assertIs<AuthState.Authenticated>(state)
-            assertEquals("new-access", state.authToken.accessToken)
+            assertEquals("a2", auth.refresh().accessToken)
+            assertEquals(1, server.requestCount)
         }
 
     @Test
-    fun `refresh failure clears tokens and emits Unauthenticated`() =
-        runTest {
-            mockServer.enqueue(MockResponse().setResponseCode(401).setBody("Unauthorized"))
-            val client = OkHttpNetworkClient(maxRetries = 1)
-            val provider =
-                JWTAuthProvider(
-                    networkClient = client,
-                    refreshUrl = mockServer.url("/refresh").toString(),
-                )
-            provider.authenticate(AuthToken("old-access", refreshToken = "old-refresh"))
+    fun `sign out during refresh discards the result`() =
+        runBlocking<Unit> {
+            server.enqueue(body("""{"access_token":"a2"}""").setBodyDelay(200, TimeUnit.MILLISECONDS))
+            val auth = signedIn()
 
-            try {
-                provider.refresh()
-            } catch (e: AuthError) {
-                // Expected: any AuthError subtype is acceptable
-            }
+            val refresh = async(Dispatchers.Default) { runCatching { auth.refresh() } }
+            server.takeRequest()
+            auth.signOut()
 
-            // After failure, state must be Unauthenticated
-            assertIs<AuthState.Unauthenticated>(provider.state.value)
+            val error = assertIs<AuthError.RefreshCancelled>(refresh.await().exceptionOrNull())
+            assertEquals(SyzygyErrorCode.cancelled, error.code)
+            assertIs<AuthState.Unauthenticated>(auth.state.value)
+            auth.awaitPendingWrites()
+            assertNull(storage.get(ACCESS))
         }
 
     @Test
-    fun `refresh with invalid response body clears tokens and emits Unauthenticated`() =
-        runTest {
-            // Response that contains no access_token field
-            mockServer.enqueue(MockResponse().setResponseCode(200).setBody("""{"error":"invalid"}"""))
-            val client = OkHttpNetworkClient(maxRetries = 1)
-            val provider =
-                JWTAuthProvider(
-                    networkClient = client,
-                    refreshUrl = mockServer.url("/refresh").toString(),
-                )
-            provider.authenticate(AuthToken("old-access", refreshToken = "old-refresh"))
+    fun `authenticate during refresh keeps the newer token`() =
+        runBlocking<Unit> {
+            server.enqueue(MockResponse().setResponseCode(401).setBodyDelay(200, TimeUnit.MILLISECONDS))
+            val auth = signedIn()
 
-            try {
-                provider.refresh()
-            } catch (e: AuthError.RefreshResponseInvalid) {
-                // Expected
-            } catch (e: AuthError) {
-                // Any AuthError is acceptable
-            }
+            val refresh = async(Dispatchers.Default) { auth.refresh() }
+            server.takeRequest()
+            auth.authenticate(AuthToken("new", "r9", future()))
 
-            assertIs<AuthState.Unauthenticated>(provider.state.value)
+            assertEquals("new", refresh.await().accessToken)
+            assertIs<AuthState.Authenticated>(auth.state.value)
+            auth.awaitPendingWrites()
+            assertEquals("new", storage.get(ACCESS))
         }
 
     @Test
-    fun `expired JWT token is detected as expired via isExpired`() {
-        // Token with expiry 10 seconds in the past
-        val pastTime = SyzygyTimestamp(System.currentTimeMillis() - 10_000)
-        val token = AuthToken("tok", expiresAt = pastTime)
-        assertTrue(token.isExpired, "Token with past expiry should be detected as expired")
-    }
+    fun `refresh without refresh token or config changes nothing`() =
+        runBlocking<Unit> {
+            val noToken = provider()
+            assertFailsWith<AuthError.RefreshNotConfigured> { noToken.refresh() }
 
-    @Test
-    fun `non-expired JWT token is not expired`() {
-        val futureTime = SyzygyTimestamp(System.currentTimeMillis() + 10_000)
-        val token = AuthToken("tok", expiresAt = futureTime)
-        assertFalse(token.isExpired, "Token with future expiry should not be expired")
-    }
+            val noRefreshToken = provider()
+            noRefreshToken.restore()
+            noRefreshToken.authenticate(AuthToken("a1", null, future()))
+            assertFailsWith<AuthError.RefreshNotConfigured> { noRefreshToken.refresh() }
+            assertIs<AuthState.Authenticated>(noRefreshToken.state.value)
 
-    @Test
-    fun `refresh throws NoRefreshToken when current token has no refresh token`() =
-        runTest {
-            val client = OkHttpNetworkClient(maxRetries = 1)
-            val provider =
-                JWTAuthProvider(
-                    networkClient = client,
-                    refreshUrl = mockServer.url("/refresh").toString(),
-                )
-            // Authenticate with no refresh token
-            provider.authenticate(AuthToken("access-only"))
-            try {
-                provider.refresh()
-            } catch (e: AuthError.NoRefreshToken) {
-                return@runTest
-            }
+            val noConfig = provider(config = null)
+            noConfig.restore()
+            noConfig.authenticate(AuthToken("a1", "r1", future()))
+            assertFailsWith<AuthError.RefreshNotConfigured> { noConfig.refresh() }
+            noConfig.awaitPendingWrites()
+            assertEquals("a1", storage.get(ACCESS))
+            assertFalse(noConfig.refreshToken())
+            assertEquals(0, server.requestCount)
         }
 
-    // ------------------------------------------------------------------
-    // Change 8a — initial Expired state when stored token is already expired
-    // ------------------------------------------------------------------
+    @Test
+    fun `stored token is restored including refresh token and expiry`() =
+        runBlocking<Unit> {
+            val expiry = future()
+            signedIn(expiresAt = expiry)
+
+            val restored = provider()
+            restored.restore()
+            restored.restore()
+
+            assertEquals(AuthState.Authenticated(AuthToken("a1", "r1", expiry)), restored.state.value)
+        }
 
     @Test
-    fun `initial state is Expired when stored token is already expired on init`() {
-        val storage = com.syzygy.services.persistence.EncryptedStorageProvider()
-        val expiredTime = SyzygyTimestamp(System.currentTimeMillis() - 60_000)
-        val token = AuthToken("expired-tok", expiresAt = expiredTime)
-        // Pre-populate storage to simulate a persisted expired token
-        val provider1 = JWTAuthProvider(storage = storage)
-        provider1.authenticate(token)
-        // Create a new provider backed by the same storage — it should restore as Expired
-        val provider2 = JWTAuthProvider(storage = storage)
-        assertIs<AuthState.Expired>(provider2.state.value)
+    fun `an expired stored token restores as Expired and refresh waits for restore`() =
+        runBlocking<Unit> {
+            signedIn(expiresAt = past())
+            server.enqueue(body("""{"access_token":"a2"}"""))
+
+            val expired = provider()
+            expired.restore()
+            assertIs<AuthState.Expired>(expired.state.value)
+
+            // refresh() straight after construction.
+            assertEquals("a2", provider().refresh().accessToken)
+        }
+
+    @Test
+    fun `authenticate and signOut before restore finishes win`() =
+        runBlocking<Unit> {
+            val gate = CompletableDeferred<Unit>()
+            val backing = InMemoryStorageProvider()
+            backing.set("stored", ACCESS)
+            val slow =
+                object : StorageProvider by backing {
+                    override suspend fun <T : Any> get(key: StorageKey<T>): T? {
+                        val value = backing.get(key)
+                        gate.await()
+                        return value
+                    }
+                }
+            val signedOut = provider(slow)
+            signedOut.signOut()
+            val authenticated = provider(slow)
+            authenticated.authenticate(AuthToken("fresh"))
+            assertEquals("fresh", authenticated.state.value.token?.accessToken)
+
+            gate.complete(Unit)
+            signedOut.restore()
+            authenticated.restore()
+
+            assertIs<AuthState.Unauthenticated>(signedOut.state.value)
+            assertEquals("fresh", authenticated.state.value.token?.accessToken)
+        }
+
+    @Test
+    fun `writes happen in call order and clear stale fields`() =
+        runBlocking<Unit> {
+            val backing = InMemoryStorageProvider()
+            val slow =
+                object : StorageProvider by backing {
+                    override suspend fun <T : Any> set(
+                        value: T,
+                        key: StorageKey<T>,
+                    ) {
+                        delay(20)
+                        backing.set(value, key)
+                    }
+                }
+            val auth = provider(slow)
+            auth.authenticate(AuthToken("a1", "r1", future()))
+            auth.signOut()
+            auth.authenticate(AuthToken("a2"))
+
+            withTimeout(5_000) { auth.awaitPendingWrites() }
+
+            assertEquals("a2", backing.get(ACCESS))
+            assertNull(backing.get(REFRESH))
+            assertNull(backing.get(EXPIRES))
+        }
+
+    @Test
+    fun `a failed write is logged and the state stays`() =
+        runBlocking<Unit> {
+            val failing =
+                object : StorageProvider by InMemoryStorageProvider() {
+                    override suspend fun <T : Any> set(
+                        value: T,
+                        key: StorageKey<T>,
+                    ): Unit = error("disk full a1")
+                }
+            val logger = SpyLogger()
+            val auth = JWTAuthProvider(failing, logger = logger)
+
+            auth.authenticate(AuthToken("a1"))
+            auth.awaitPendingWrites()
+
+            assertIs<AuthState.Authenticated>(auth.state.value)
+            assertTrue("Could not update the stored token" in logger.dump())
+            assertFalse("a1" in logger.dump())
+        }
+
+    @Test
+    fun `decodeJwtExpiry reads base64url payloads with or without padding`() {
+        val token = jwt("""{"exp":2000000000,"n":"??>"}""")
+        assertEquals(2_000_000_000L, decodeJwtExpiry(token))
+        val parts = token.split(".")
+        val padded = parts[1] + "=".repeat((4 - parts[1].length % 4) % 4)
+        assertEquals(2_000_000_000L, decodeJwtExpiry("${parts[0]}.$padded.sig"))
+        assertNull(decodeJwtExpiry("not-a-jwt"))
+        assertNull(decodeJwtExpiry(jwt("""{"sub":"x"}""")))
     }
 
-    // ------------------------------------------------------------------
-    // Change 8d — signOut() when already signed out does not throw
-    // ------------------------------------------------------------------
+    @Test
+    fun `expiry comes from the JWT when expires_in is absent`() =
+        runBlocking<Unit> {
+            server.enqueue(body("""{"access_token":"${jwt("""{"exp":2000000000}""")}"}"""))
+            assertEquals(SyzygyTimestamp(2_000_000_000_000), signedIn().refresh().expiresAt)
+        }
 
     @Test
-    fun `signOut when already signed out does not throw and remains unauthenticated`() {
-        val provider = JWTAuthProvider()
-        // Provider starts unauthenticated — calling signOut should be a no-op
-        provider.signOut()
-        assertIs<AuthState.Unauthenticated>(provider.state.value)
-        // Calling it a second time should also not throw
-        provider.signOut()
-        assertIs<AuthState.Unauthenticated>(provider.state.value)
-    }
+    fun `biometrics use the injected authenticator`() =
+        runBlocking<Unit> {
+            val none = provider()
+            assertFalse(none.canUseBiometric())
+            assertFalse(none.authenticateWithBiometric("why"))
 
-    // ------------------------------------------------------------------
-    // Biometric stub tests (ITEM 5)
-    // ------------------------------------------------------------------
+            val reasons = mutableListOf<String>()
+            val working =
+                object : BiometricAuthenticator {
+                    override fun isAvailable() = true
 
-    @Test
-    fun canUseBiometricReturnsFalse() {
-        val provider = JWTAuthProvider()
-        assertFalse(provider.canUseBiometric())
-    }
+                    override suspend fun authenticate(reason: String) = reasons.add(reason)
+                }
+            val auth = JWTAuthProvider(storage, biometricAuthenticator = working)
+            assertTrue(auth.canUseBiometric())
+            assertTrue(auth.authenticateWithBiometric("Unlock"))
+            assertEquals(listOf("Unlock"), reasons)
 
-    @Test
-    fun authenticateWithBiometricReturnsUnauthenticated() =
-        runTest {
-            val provider = JWTAuthProvider()
-            val result = provider.authenticateWithBiometric("test reason")
-            assertEquals(false, result)
+            val broken =
+                object : BiometricAuthenticator {
+                    override fun isAvailable(): Boolean = error("boom")
+
+                    override suspend fun authenticate(reason: String): Boolean = error("boom")
+                }
+            val failing = JWTAuthProvider(storage, biometricAuthenticator = broken)
+            assertFalse(failing.canUseBiometric())
+            assertFalse(failing.authenticateWithBiometric("why"))
         }
 }
