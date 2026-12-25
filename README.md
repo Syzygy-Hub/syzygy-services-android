@@ -126,4 +126,4 @@ FirebaseMessaging.getInstance().token.addOnCompleteListener { task ->
 
 ## License
 
-MIT
+MIT © [Ayush Kumar Sethi](https://github.com/aks5686). See [LICENSE](LICENSE).

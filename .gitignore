@@ -1,68 +1,70 @@
-# Compiled class file
+# Syzygy Android .gitignore (same template in every Android repo)
+
+# macOS
+.DS_Store
+.DS_Store?
+**/.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+
+# Editors and IDEs
+.idea/
+*.iml
+.vscode/
+*.swp
+*.swo
+*~
+misc.xml
+deploymentTargetDropDown.xml
+render.experimental.xml
+
+# Local configuration (SDK path etc.)
+local.properties
+
+# Gradle and build output
+.gradle/
+build/
+.kotlin/
+captures/
+.externalNativeBuild/
+.cxx/
+output-metadata.json
+coverage/
+
+# Compiled and packaged files
 *.class
-
-# Log file
-*.log
-
-# BlueJ files
-*.ctxt
-
-# Mobile Tools for Java (J2ME)
-.mtj.tmp/
-
-# Package Files #
 *.jar
 !gradle/wrapper/gradle-wrapper.jar
 *.war
 *.nar
 *.ear
+*.aab
+*.apk
 *.zip
 *.tar.gz
 *.rar
 
-# Gradle
-.gradle/
-build/
-
-# virtual machine crash logs
+# Logs and crash / profiling dumps
+*.log
 hs_err_pid*
 replay_pid*
+*.hprof
 
-# Kotlin Gradle plugin data
-.kotlin/
-
-# macOS
-.DS_Store
-.github/.DS_Store
-**/.DS_Store
-
-# Editor config (fetched from org CI — not committed)
-.editorconfig
-
-# Local configuration file (sdk path, etc)
-local.properties
-
-# Android Studio generated files and folders
-captures/
-.externalNativeBuild/
-.cxx/
-*.aab
-*.apk
-output-metadata.json
-
-# IntelliJ
-*.iml
-.idea/
-misc.xml
-deploymentTargetDropDown.xml
-render.experimental.xml
-
-# Keystore files
+# Keys and service config
 *.jks
 *.keystore
-
-# Google Services (e.g. APIs or Firebase)
 google-services.json
 
-# Android Profiling
-*.hprof
+# Other toolchains
+.swiftpm/
+xcuserdata/
+node_modules/
+
+# Tool scratch files
+*.ctxt
+.mtj.tmp/
+
+# Repo-specific
+# .editorconfig is fetched from the org in CI, not committed
+.editorconfig

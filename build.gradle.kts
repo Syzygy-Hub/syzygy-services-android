@@ -63,8 +63,8 @@
  */
 
 plugins {
-    id("org.jetbrains.kotlin.jvm") version "2.0.21"
-    id("org.jlleitschuh.gradle.ktlint") version "12.1.2"
+    alias(libs.plugins.kotlin.jvm)
+    alias(libs.plugins.ktlint)
     id("maven-publish")
 }
 
@@ -87,26 +87,26 @@ sourceSets {
 dependencies {
     // Syzygy Foundation — api() so consumers inherit Foundation types (e.g. StorageKey,
     // AuthState) without re-declaring the dependency. Changed from implementation() per MED-06.
-    api("com.github.Syzygy-Hub:syzygy-foundation-android:3.0.0")
+    api(libs.syzygy.foundation)
 
-    // Coroutines
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.9.0")
+    // Coroutines — api(): Flow and StateFlow appear in the public API.
+    api(libs.kotlinx.coroutines.core)
 
     // OkHttp is the standard JVM/Android HTTP client — approved as a platform
     // networking primitive. MockWebServer is test-only. Both are analogous to
     // URLSession (iOS), fetch (RN), and dart:io HttpClient (Flutter).
-    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation(libs.okhttp)
 
     // Unit tests — JUnit 5
-    testImplementation("org.jetbrains.kotlin:kotlin-test-junit5:2.0.21")
-    testImplementation("org.junit.jupiter:junit-jupiter:5.10.2")
-    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+    testImplementation(libs.kotlin.test.junit5)
+    testImplementation(libs.junit.jupiter)
+    testRuntimeOnly(libs.junit.platform.launcher)
 
     // Coroutines test
-    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
+    testImplementation(libs.kotlinx.coroutines.test)
 
     // MockWebServer for NetworkClient tests
-    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
+    testImplementation(libs.okhttp.mockwebserver)
 }
 
 // ---------------------------------------------------------------------------
@@ -121,6 +121,15 @@ val mainSourcesJar by tasks.registering(Jar::class) {
 publishing {
     publications {
         create<MavenPublication>("release") {
+            pom {
+                developers {
+                    developer {
+                        id.set("aks5686")
+                        name.set("Ayush Kumar Sethi")
+                        url.set("https://github.com/aks5686")
+                    }
+                }
+            }
             from(components["java"])
             groupId = "com.github.Syzygy-Hub"
             artifactId = "syzygy-services-android"
@@ -141,7 +150,7 @@ tasks.withType<Test> {
 val ktlintCli: Configuration by configurations.creating
 
 dependencies {
-    ktlintCli("com.pinterest.ktlint:ktlint-cli:1.0.1")
+    ktlintCli(libs.ktlint.cli)
 }
 
 val ktlintCheckSources by tasks.registering(JavaExec::class) {
