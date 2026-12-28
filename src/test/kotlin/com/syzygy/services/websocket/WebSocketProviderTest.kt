@@ -8,8 +8,10 @@ import com.syzygyhub.foundation.errors.SyzygyErrorCode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -184,10 +186,13 @@ class WebSocketProviderTest {
     fun `disconnect stays disconnected and the stream survives a later connect`() =
         runBlocking<Unit> {
             accept(2)
-            val received = async(Dispatchers.Default) { socket.messages.toList() }
+            // Wait for each echo itself: a fixed delay loses one that arrives late.
+            val echoes = Channel<WebSocketMessage>(Channel.UNLIMITED)
+            val received =
+                async(Dispatchers.Default) { socket.messages.onEach { echoes.trySend(it) }.toList() }
             socket.connect(url())
             socket.sendText("one")
-            delay(200)
+            withTimeout(5_000) { echoes.receive() }
             socket.disconnect()
             socket.disconnect()
             delay(200)
@@ -199,7 +204,7 @@ class WebSocketProviderTest {
 
             socket.connect(url())
             socket.sendText("two")
-            delay(200)
+            withTimeout(5_000) { echoes.receive() }
             socket.dispose()
 
             val messages = withTimeout(5_000) { received.await() }
