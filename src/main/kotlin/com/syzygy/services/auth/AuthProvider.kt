@@ -18,7 +18,9 @@ import com.syzygyhub.foundation.contracts.network.NetworkRequest
 import com.syzygyhub.foundation.contracts.network.NetworkResponse
 import com.syzygyhub.foundation.contracts.storage.StorageKey
 import com.syzygyhub.foundation.contracts.storage.StorageProvider
+import com.syzygyhub.foundation.primitives.time.SystemTimeProvider
 import com.syzygyhub.foundation.primitives.time.SyzygyTimestamp
+import com.syzygyhub.foundation.primitives.time.TimeProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -64,14 +66,27 @@ internal fun decodeJwtExpiry(jwt: String): Long? =
  *   [AuthenticatedNetworkClient]. Redirects are never followed for an
  *   [OkHttpNetworkClient]; another implementation must not follow them either.
  * @param biometricAuthenticator Used by the biometric methods; `null` means unavailable.
+ *   It is a yes/no check inside the app, not protection for the stored token; see
+ *   [BiometricAuthenticator].
+ * @param timeProvider Token expiry is computed and checked against it.
  */
 class JWTAuthProvider(
+    private val timeProvider: TimeProvider,
     private val storage: StorageProvider,
     private val refreshConfig: TokenRefreshConfig? = null,
     refreshClient: NetworkClientProtocol? = null,
     private val biometricAuthenticator: BiometricAuthenticator? = null,
     private val logger: LoggerProtocol? = null,
 ) : AuthProvider {
+    /** Uses the system clock. */
+    constructor(
+        storage: StorageProvider,
+        refreshConfig: TokenRefreshConfig? = null,
+        refreshClient: NetworkClientProtocol? = null,
+        biometricAuthenticator: BiometricAuthenticator? = null,
+        logger: LoggerProtocol? = null,
+    ) : this(SystemTimeProvider(), storage, refreshConfig, refreshClient, biometricAuthenticator, logger)
+
     /** Stores the token with [SecureStorageProvider] and uses the system biometric prompt. */
     constructor(
         context: Context,
@@ -80,6 +95,23 @@ class JWTAuthProvider(
         biometricAuthenticator: BiometricAuthenticator? = AndroidBiometricAuthenticator(context),
         logger: LoggerProtocol? = null,
     ) : this(SecureStorageProvider(context), refreshConfig, refreshClient, biometricAuthenticator, logger)
+
+    /** Like the `Context` constructor, with a [timeProvider]. */
+    constructor(
+        timeProvider: TimeProvider,
+        context: Context,
+        refreshConfig: TokenRefreshConfig? = null,
+        refreshClient: NetworkClientProtocol? = null,
+        biometricAuthenticator: BiometricAuthenticator? = AndroidBiometricAuthenticator(context),
+        logger: LoggerProtocol? = null,
+    ) : this(
+        timeProvider,
+        SecureStorageProvider(context),
+        refreshConfig,
+        refreshClient,
+        biometricAuthenticator,
+        logger,
+    )
 
     private class Flight(
         val generation: Long,
@@ -116,6 +148,8 @@ class JWTAuthProvider(
 
     internal fun currentToken(): AuthToken? = synchronized(lock) { token }
 
+    internal fun isExpired(value: AuthToken): Boolean = value.expiresAt?.let { it < timeProvider.now() } ?: false
+
     override fun authenticate(token: AuthToken) {
         synchronized(lock) {
             generation++
@@ -136,7 +170,9 @@ class JWTAuthProvider(
     /**
      * Exchanges the refresh token for a new access token. Concurrent calls share
      * one request. If [authenticate] is called meanwhile, the newer token is
-     * kept and returned.
+     * kept and returned. It returns only after the new token has been written to
+     * storage, and a rejected refresh throws only after the stored token has been
+     * removed. A failed write is logged and the token is still returned.
      *
      * @throws AuthError
      */
@@ -211,26 +247,55 @@ class JWTAuthProvider(
             failure = e
         }
 
-        return synchronized(lock) {
-            if (flight?.generation == startedAt) flight = null
-            if (signedOutAt > startedAt) throw AuthError.RefreshCancelled()
-            val current = token ?: throw AuthError.RefreshCancelled()
-            if (generation != startedAt) return@synchronized current
-
-            if (refreshed != null) {
-                apply(refreshed, AuthState.Authenticated(refreshed))
-                persist(refreshed)
-                return@synchronized refreshed
+        try {
+            val (write, rejected) =
+                synchronized(lock) { settle(refreshed, failure, startedAt) }
+            // Joined outside the lock, so authenticate() and signOut() are not held up.
+            write?.join()
+            if (rejected != null) throw AuthError.RefreshRejected(rejected)
+            return synchronized(lock) {
+                // A sign-out during the write wins; its delete is queued behind it.
+                if (signedOutAt > startedAt) throw AuthError.RefreshCancelled()
+                token ?: throw AuthError.RefreshCancelled()
             }
-            val status = (failure as? NetworkError)?.statusCode
-            if (status == 400 || status == 401) {
-                apply(null, AuthState.Unauthenticated)
-                delete()
-                throw AuthError.RefreshRejected(status)
-            }
-            _state.value = if (current.isExpired) AuthState.Expired(current) else AuthState.Authenticated(current)
-            throw failure?.let { AuthError.RefreshFailed(it) } ?: AuthError.RefreshResponseInvalid()
+        } finally {
+            // Cleared only now, so callers arriving during the write share this refresh.
+            synchronized(lock) { if (flight?.generation == startedAt) flight = null }
         }
+    }
+
+    private class Settled(
+        val write: Job?,
+        val rejectedStatus: Int? = null,
+    ) {
+        operator fun component1() = write
+
+        operator fun component2() = rejectedStatus
+    }
+
+    // Called with lock held. Applies the answer and queues the storage change to wait for.
+    private fun settle(
+        refreshed: AuthToken?,
+        failure: Exception?,
+        startedAt: Long,
+    ): Settled {
+        if (signedOutAt > startedAt) throw AuthError.RefreshCancelled()
+        val current = token ?: throw AuthError.RefreshCancelled()
+        if (generation != startedAt) return Settled(lastWrite)
+
+        if (refreshed != null) {
+            apply(refreshed, AuthState.Authenticated(refreshed))
+            persist(refreshed)
+            return Settled(lastWrite)
+        }
+        val status = (failure as? NetworkError)?.statusCode
+        if (status == 400 || status == 401) {
+            apply(null, AuthState.Unauthenticated)
+            delete()
+            return Settled(lastWrite, status)
+        }
+        _state.value = if (isExpired(current)) AuthState.Expired(current) else AuthState.Authenticated(current)
+        throw failure?.let { AuthError.RefreshFailed(it) } ?: AuthError.RefreshResponseInvalid()
     }
 
     // A redirect could carry the refresh token to another host.
@@ -277,7 +342,7 @@ class JWTAuthProvider(
                 else -> null
             }?.takeIf { it.isFinite() }
         val expiresAt =
-            expiresIn?.let { SyzygyTimestamp(System.currentTimeMillis() + (it * 1000).toLong()) }
+            expiresIn?.let { SyzygyTimestamp(timeProvider.now().millisecondsSinceEpoch + (it * 1000).toLong()) }
                 ?: decodeJwtExpiry(access)?.let { SyzygyTimestamp(it * 1000) }
         val refresh = (json["refresh_token"] as? String)?.takeIf { it.isNotEmpty() } ?: oldRefreshToken
         return AuthToken(access, refresh, expiresAt)
@@ -291,7 +356,8 @@ class JWTAuthProvider(
             val stored = AuthToken(access, refresh, expiresAt)
             synchronized(lock) {
                 if (generation == 0L) {
-                    apply(stored, if (stored.isExpired) AuthState.Expired(stored) else AuthState.Authenticated(stored))
+                    val expired = isExpired(stored)
+                    apply(stored, if (expired) AuthState.Expired(stored) else AuthState.Authenticated(stored))
                 }
             }
         } catch (e: CancellationException) {

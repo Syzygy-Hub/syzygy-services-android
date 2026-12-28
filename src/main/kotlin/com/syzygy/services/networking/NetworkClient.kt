@@ -7,6 +7,8 @@ import com.syzygyhub.foundation.contracts.network.NetworkMethod
 import com.syzygyhub.foundation.contracts.network.NetworkRequest
 import com.syzygyhub.foundation.contracts.network.NetworkResponse
 import com.syzygyhub.foundation.errors.SyzygyErrorCode
+import com.syzygyhub.foundation.primitives.time.SystemTimeProvider
+import com.syzygyhub.foundation.primitives.time.TimeProvider
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Callback
@@ -110,6 +112,20 @@ class OkHttpNetworkClient(
     client: OkHttpClient? = null,
 ) : NetworkClientProtocol,
     AutoCloseable {
+    /** Measures the elapsed time in log entries with [timeProvider]. Retry waits still use [backoffClock]. */
+    constructor(
+        timeProvider: TimeProvider,
+        timeouts: TimeoutConfiguration = TimeoutConfiguration(),
+        interceptors: List<RequestInterceptor> = emptyList(),
+        maxRetries: Int = 3,
+        logger: LoggerProtocol? = null,
+        backoffClock: BackoffClock = ExponentialBackoffClock(),
+        client: OkHttpClient? = null,
+    ) : this(timeouts, interceptors, maxRetries, logger, backoffClock, client) {
+        this.timeProvider = timeProvider
+    }
+
+    private var timeProvider: TimeProvider = SystemTimeProvider()
     private val ownsClient = client == null
 
     private val okHttpClient: OkHttpClient =
@@ -178,7 +194,7 @@ class OkHttpNetworkClient(
                 .newBuilder()
                 .callTimeout(maxOf(1L, (seconds * 1000).toLong()), TimeUnit.MILLISECONDS)
                 .build()
-        val startMs = System.currentTimeMillis()
+        val startedAt = timeProvider.now()
 
         var attempt = 0
         while (true) {
@@ -190,7 +206,7 @@ class OkHttpNetworkClient(
                         "NetworkClient response: ${response.statusCode} $safeUrl",
                         mapOf(
                             "status_code" to response.statusCode.toString(),
-                            "elapsed_ms" to (System.currentTimeMillis() - startMs).toString(),
+                            "elapsed_ms" to timeProvider.since(startedAt).milliseconds.toString(),
                             "body_size" to response.data.size.toString(),
                         ),
                     )

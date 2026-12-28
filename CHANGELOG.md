@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.5.7] - 2026-12-28
+
+### Added
+- `AndroidConnectivityProvider`, the Foundation `ConnectivityProvider`; the manifest adds `ACCESS_NETWORK_STATE`
+- More keys are redacted, such as `passwd`, `otp`, `private_key`, `signature`, `x-goog-api-key` and `card_number`; `key` and `sig` in URL parameters
+- `JWTAuthProvider`, `AuthenticatedNetworkClient`, `OkHttpNetworkClient`, `NetworkRemoteConfigProvider` and `ConsoleAnalyticsProvider` accept a Foundation `TimeProvider`
+- The limits of the biometric check are documented
+
+### Fixed
+- `refresh()` returns only after the new token is stored, and a rejected refresh only after the old one is removed
+- A sensitive URL parameter after a `?` inside a fragment, as in `#/cb?token=x`, is now redacted
+
 ## [3.5.0] - 2026-12-25
 
 ### Added
@@ -129,7 +141,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CrashReporter interface and console crash logging stub
 - WebSocketProvider interface and OkHttp-style WebSocket stub
 
-[Unreleased]: https://github.com/Syzygy-Hub/syzygy-services-android/compare/3.0.0...HEAD
+[Unreleased]: https://github.com/Syzygy-Hub/syzygy-services-android/compare/3.5.7...HEAD
+[3.5.7]: https://github.com/Syzygy-Hub/syzygy-services-android/compare/3.5.0...3.5.7
+[3.5.0]: https://github.com/Syzygy-Hub/syzygy-services-android/compare/3.0.0...3.5.0
 [3.0.0]: https://github.com/Syzygy-Hub/syzygy-services-android/compare/1.2.0...3.0.0
 [1.2.0]: https://github.com/Syzygy-Hub/syzygy-services-android/compare/1.1.0...1.2.0
 [1.1.0]: https://github.com/Syzygy-Hub/syzygy-services-android/compare/1.0.0...1.1.0

@@ -1,4 +1,4 @@
-[![Android](https://img.shields.io/badge/Android-Kotlin-3DDC84?style=flat)](https://developer.android.com) [![Kotlin](https://img.shields.io/badge/Kotlin-2.1%2B-7F52FF?logo=kotlin&logoColor=white&style=flat)](https://kotlinlang.org) [![CI](https://img.shields.io/github/actions/workflow/status/Syzygy-Hub/syzygy-services-android/ci.yml?label=ci&style=flat)](https://github.com/Syzygy-Hub/syzygy-services-android/actions/workflows/ci.yml) [![Version](https://img.shields.io/badge/version-3.5.0-D85A30?style=flat)](https://github.com/Syzygy-Hub/syzygy-services-android/releases) [![License](https://img.shields.io/badge/License-MIT-green?style=flat)](LICENSE)
+[![Android](https://img.shields.io/badge/Android-Kotlin-3DDC84?style=flat)](https://developer.android.com) [![Kotlin](https://img.shields.io/badge/Kotlin-2.1%2B-7F52FF?logo=kotlin&logoColor=white&style=flat)](https://kotlinlang.org) [![CI](https://img.shields.io/github/actions/workflow/status/Syzygy-Hub/syzygy-services-android/ci.yml?label=ci&style=flat)](https://github.com/Syzygy-Hub/syzygy-services-android/actions/workflows/ci.yml) [![Version](https://img.shields.io/badge/version-3.5.7-D85A30?style=flat)](https://github.com/Syzygy-Hub/syzygy-services-android/releases) [![License](https://img.shields.io/badge/License-MIT-green?style=flat)](LICENSE)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Syzygy-Hub/.github/main/brand/assets/banners/syzygy-banner-dark-1200.png">
@@ -7,7 +7,7 @@
 
 # syzygy-services-android
 
-Concrete I/O service implementations for the Syzygy Android ecosystem — networking, persistence, auth, file management, push notifications, device services, remote config, analytics, crash reporting, and WebSocket.
+Concrete I/O service implementations for the Syzygy Android ecosystem — networking, persistence, auth, file management, push notifications, device services, remote config, analytics, crash reporting, WebSocket, and online/offline detection.
 
 ## Modules
 
@@ -24,6 +24,7 @@ All packages start with `com.syzygy.services`.
 | Remote Config | `remoteconfig` | `RemoteConfigProvider` | `NetworkRemoteConfigProvider` |
 | WebSocket | `websocket` | `WebSocketProvider` (Foundation) | `OkHttpWebSocketProvider` |
 | Crash Reporting | `crashreporting` | `CrashReporter` | your own |
+| Connectivity | `connectivity` | `ConnectivityProvider` (Foundation) | `AndroidConnectivityProvider` |
 | Testing | `testing` | | `InMemoryStorageProvider`, `ConsoleAnalyticsProvider`, `ConsoleCrashReporter`, `StubPushProvider`, `StubPushAdapter` |
 
 ## Installation
@@ -37,7 +38,7 @@ maven { url = uri("https://jitpack.io") }
 **Step 2:** Add the dependency to your Android module's `build.gradle.kts`:
 
 ```kotlin
-implementation("com.github.Syzygy-Hub:syzygy-services-android:3.5.0")
+implementation("com.github.Syzygy-Hub:syzygy-services-android:3.5.7")
 ```
 
 ## Requirements
@@ -71,7 +72,7 @@ scope.launch {
 }
 ```
 
-`refresh()` posts `grant_type=refresh_token` and never follows a redirect. Only HTTP 400 or 401 signs the user out; network errors, timeouts, other statuses and unreadable responses keep the token. It throws `AuthError`.
+`refresh()` posts `grant_type=refresh_token` and never follows a redirect. It returns only after the new token is stored (a failed write is logged and the token still returned), and a rejected refresh throws only after the old token is removed. Only HTTP 400 or 401 signs the user out; network errors, timeouts, other statuses and unreadable responses keep the token. It throws `AuthError`.
 
 ## Calling your API
 
@@ -151,7 +152,34 @@ scope.launch {
 }
 ```
 
-The system prompt needs API 28+. The library manifest declares `USE_BIOMETRIC` (and `USE_FINGERPRINT` up to API 28). This is a presence check; it does not unlock the storage key.
+The system prompt needs API 28+. The library manifest declares `USE_BIOMETRIC` (and `USE_FINGERPRINT` up to API 28). This is a presence check; it does not unlock the storage key. Limits:
+
+- It is a yes/no check inside the app. It does not encrypt or bind the stored token.
+- A rooted or modified app can bypass it.
+- The server must verify anything sensitive.
+- Which biometrics count is decided by the platform; Android accepts the weak class.
+
+## Online and offline
+
+```kotlin
+val connectivity = AndroidConnectivityProvider(context)
+
+scope.launch {
+    connectivity.state.collect { state -> println(state) } // UNKNOWN, CONNECTED or DISCONNECTED
+}
+
+connectivity.dispose() // when no longer needed
+```
+
+`CONNECTED` means the default network has both the INTERNET and VALIDATED capabilities. The library manifest declares `ACCESS_NETWORK_STATE`; a `SecurityException` leaves the state `UNKNOWN`.
+
+## Redaction
+
+Sensitive keys (tokens, passwords, API keys, card numbers and similar) are hidden in logged headers and URLs, analytics properties and crash data. In URL query and fragment parameters, `key` and `sig` are hidden too.
+
+## Time
+
+`JWTAuthProvider`, `AuthenticatedNetworkClient`, `OkHttpNetworkClient`, `NetworkRemoteConfigProvider` and `ConsoleAnalyticsProvider` accept a Foundation `TimeProvider`; the system clock is the default.
 
 ## WebSocket
 

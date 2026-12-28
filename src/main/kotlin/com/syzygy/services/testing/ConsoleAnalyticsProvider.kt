@@ -7,6 +7,8 @@ import com.syzygyhub.foundation.contracts.analytics.AnalyticsEvent
 import com.syzygyhub.foundation.contracts.analytics.AnalyticsProvider
 import com.syzygyhub.foundation.contracts.analytics.AnalyticsValue
 import com.syzygyhub.foundation.primitives.id.SyzygyID
+import com.syzygyhub.foundation.primitives.time.SystemTimeProvider
+import com.syzygyhub.foundation.primitives.time.TimeProvider
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -24,6 +26,17 @@ class ConsoleAnalyticsProvider(
     constructor(context: Context) : this(
         context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0,
     )
+
+    /** Stamps [trackScreen] events with the time from [timeProvider]. */
+    constructor(
+        timeProvider: TimeProvider,
+        debugLogging: Boolean = false,
+        output: (String) -> Unit = ::println,
+    ) : this(debugLogging, output) {
+        this.timeProvider = timeProvider
+    }
+
+    private var timeProvider: TimeProvider = SystemTimeProvider()
 
     /** A random ID for the current session; [reset] starts a new one. */
     var sessionId: String = newSessionId()
@@ -66,7 +79,7 @@ class ConsoleAnalyticsProvider(
         properties: Map<String, AnalyticsValue> = emptyMap(),
     ) {
         val merged = properties + ("screen_name" to AnalyticsValue.of(screenName))
-        track(AnalyticsEvent(name = "screen.viewed", properties = merged))
+        track(AnalyticsEvent(name = "screen.viewed", properties = merged, timestamp = timeProvider.now()))
     }
 
     /** The traits set by [identify]. */

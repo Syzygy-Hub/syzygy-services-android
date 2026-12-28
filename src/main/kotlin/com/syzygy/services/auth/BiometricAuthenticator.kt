@@ -10,7 +10,14 @@ import android.os.CancellationSignal
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
 
-/** Biometric check used by [JWTAuthProvider]. */
+/**
+ * Biometric check used by [JWTAuthProvider].
+ *
+ * It is a yes/no check inside the app. It does not encrypt or bind the stored
+ * token, and a rooted or modified app can bypass it, so the server must verify
+ * anything sensitive. Which biometrics count is decided by the platform; Android
+ * accepts the weak class.
+ */
 interface BiometricAuthenticator {
     /** Whether biometric authentication can be used now. */
     fun isAvailable(): Boolean
