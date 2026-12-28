@@ -175,7 +175,7 @@ connectivity.dispose() // when no longer needed
 
 ## Redaction
 
-Sensitive keys (tokens, passwords, API keys, card numbers and similar) are hidden in logged headers and URLs, analytics properties and crash data. In URL query and fragment parameters, `key` and `sig` are hidden too.
+Sensitive keys (tokens, passwords, API keys, card numbers and similar) are hidden in logged headers and URLs, analytics properties and crash data. In URL query parameters, `key` and `sig` are hidden too. A URL's userinfo and whole fragment are hidden, including URLs inside logged text, error messages and breadcrumbs.
 
 ## Time
 

@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - `refresh()` returns only after the new token is stored, and a rejected refresh only after the old one is removed
-- A sensitive URL parameter after a `?` inside a fragment, as in `#/cb?token=x`, is now redacted
+- Redaction gives the same output on every platform: the whole URL fragment is hidden, a parameter name may also follow `;` or `?`, and URLs inside logged text, values, error messages, stack traces and breadcrumbs are redacted
 
 ## [3.5.0] - 2026-12-25
 

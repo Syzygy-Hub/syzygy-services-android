@@ -54,7 +54,7 @@ class ConsoleCrashReporter : CrashReporter {
         metadata: Map<String, String>,
     ) {
         val cls = error::class.simpleName
-        val msg = error.message
+        val msg = error.message?.let(RedactionPolicy::redactText)
         val crumbs = redactedBreadcrumbs()
         val redactedUser = userId?.let { RedactionPolicy.redact("userId", it) }
         logger(
@@ -75,8 +75,9 @@ class ConsoleCrashReporter : CrashReporter {
         val crumbs = redactedBreadcrumbs()
         val redactedUser = userId?.let { RedactionPolicy.redact("userId", it) }
         logger(
-            "[CrashReporter] FATAL message=$message metadata=${RedactionPolicy.redactMap(metadata)} " +
-                "user=$redactedUser keys=${RedactionPolicy.redactMap(customKeys)} breadcrumbs=$crumbs",
+            "[CrashReporter] FATAL message=${RedactionPolicy.redactText(message)} " +
+                "metadata=${RedactionPolicy.redactMap(metadata)} user=$redactedUser " +
+                "keys=${RedactionPolicy.redactMap(customKeys)} breadcrumbs=$crumbs",
         )
     }
 
@@ -125,7 +126,8 @@ class ConsoleCrashReporter : CrashReporter {
             breadcrumbs.addLast(Breadcrumb(message, metadata))
         }
         logger(
-            "[CrashReporter] BREADCRUMB message=$message metadata=${metadata?.let { RedactionPolicy.redactMap(it) }}",
+            "[CrashReporter] BREADCRUMB message=${RedactionPolicy.redactText(message)} " +
+                "metadata=${metadata?.let { RedactionPolicy.redactMap(it) }}",
         )
     }
 
@@ -138,7 +140,10 @@ class ConsoleCrashReporter : CrashReporter {
 
     private fun redactedBreadcrumbs(): List<Breadcrumb> =
         getBreadcrumbs().map { crumb ->
-            crumb.copy(metadata = crumb.metadata?.let(RedactionPolicy::redactMap))
+            Breadcrumb(
+                RedactionPolicy.redactText(crumb.message),
+                crumb.metadata?.let(RedactionPolicy::redactMap),
+            )
         }
 
     /** Returns a snapshot of all stored breadcrumbs in chronological order (for inspection in tests). */

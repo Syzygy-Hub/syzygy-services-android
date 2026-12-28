@@ -154,7 +154,7 @@ class NetworkRemoteConfigProvider(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            val reason = (e as? SyzygyError)?.message ?: e.javaClass.simpleName
+            val reason = RedactionPolicy.redactText((e as? SyzygyError)?.message ?: e.javaClass.simpleName)
             logger?.warning(
                 "RemoteConfigProvider: fetch failed — $reason",
                 mapOf("url" to safeUrl, "reason" to reason),

@@ -77,10 +77,11 @@ internal object RedactionPolicy {
 
     private fun normalize(key: String): String = key.lowercase().replace("-", "").replace("_", "")
 
+    /** The value for a log line: hidden under a sensitive [key], else with any URL in it redacted. */
     fun redact(
         key: String,
         value: String,
-    ): String = if (isSensitive(key)) REDACTED else value
+    ): String = if (isSensitive(key)) REDACTED else redactText(value)
 
     fun redactMap(map: Map<String, String>): Map<String, String> = map.mapValues { (key, value) -> redact(key, value) }
 
@@ -91,50 +92,90 @@ internal object RedactionPolicy {
 
     private fun redactValue(value: AnalyticsValue): AnalyticsValue =
         when (value) {
+            is AnalyticsValue.StringValue -> AnalyticsValue.StringValue(redactText(value.value))
             is AnalyticsValue.ObjectValue -> AnalyticsValue.ObjectValue(redactValues(value.values))
             is AnalyticsValue.ListValue -> AnalyticsValue.ListValue(value.values.map(::redactValue))
             else -> value
         }
 
-    /** Redacts userinfo and the values of sensitive query and fragment parameters. */
-    fun redactUrl(url: String): String {
-        val hash = url.indexOf('#')
-        val beforeFragment = if (hash < 0) url else url.substring(0, hash)
-        val question = beforeFragment.indexOf('?')
-        var base = if (question < 0) beforeFragment else beforeFragment.substring(0, question)
-        base = base.replace(Regex("^([a-zA-Z][a-zA-Z0-9+.-]*://)[^/]*@"), "$1$REDACTED@")
-        return buildString {
-            append(base)
-            if (question >= 0) append('?').append(redactParameters(beforeFragment.substring(question + 1)))
-            if (hash >= 0) append('#').append(redactFragment(url.substring(hash + 1)))
-        }
-    }
-
-    private fun redactParameters(parameters: String): String =
-        parameters.split('&').joinToString("&") { pair ->
-            val equals = pair.indexOf('=')
-            if (equals < 0) return@joinToString pair
-            val rawKey = pair.substring(0, equals)
-            val key = runCatching { URLDecoder.decode(rawKey, "UTF-8") }.getOrDefault(rawKey)
-            if (isSensitiveParameter(key)) "$rawKey=$REDACTED" else pair
-        }
-
-    // A fragment can carry its own query ("/cb?token=x"), so a key may also start after a '?'.
-    private fun redactFragment(fragment: String): String =
-        fragment.split('&').joinToString("&", transform = ::redactPart)
-
-    private fun redactPart(part: String): String {
-        var from = 0
+    /**
+     * Redacts every URL inside [text]: a scheme, `://` and everything up to white space,
+     * a quote, `<` or `>`. The rest of the text is kept. Takes linear time.
+     */
+    fun redactText(text: String): String {
+        val result = StringBuilder()
+        var copied = 0
+        var search = 0
         while (true) {
-            val equals = part.indexOf('=', from)
-            if (equals < 0) return part
-            val rawKey = part.substring(maxOf(from, part.lastIndexOf('?', equals) + 1), equals)
-            val key = runCatching { URLDecoder.decode(rawKey, "UTF-8") }.getOrDefault(rawKey)
-            // Everything after a sensitive key is hidden, including any further '?'.
-            if (isSensitiveParameter(key)) return part.substring(0, equals + 1) + REDACTED
-            val next = part.indexOf('?', equals)
-            if (next < 0) return part
-            from = next + 1
+            val separator = text.indexOf("://", search)
+            if (separator < 0) break
+            var start = separator
+            while (start > copied && isSchemeCharacter(text[start - 1])) start--
+            while (start < separator && !isAsciiLetter(text[start])) start++
+            var end = separator + 3
+            if (start < separator) {
+                while (end < text.length && !endsUrl(text[end])) end++
+                result.append(text, copied, start).append(redactUrl(text.substring(start, end)))
+                copied = end
+            }
+            search = end
+        }
+        return if (copied == 0) text else result.append(text, copied, text.length).toString()
+    }
+
+    /** Redacts userinfo, the values of sensitive query parameters and the whole fragment of one URL. */
+    fun redactUrl(url: String): String {
+        val safe = redactUserInfo(url)
+        val hash = safe.indexOf('#')
+        val beforeFragment = if (hash < 0) safe else safe.substring(0, hash)
+        val question = beforeFragment.indexOf('?')
+        return buildString {
+            if (question < 0) {
+                append(beforeFragment)
+            } else {
+                append(beforeFragment, 0, question + 1)
+                append(beforeFragment.substring(question + 1).split('&').joinToString("&", transform = ::redactPart))
+            }
+            if (hash >= 0) {
+                append('#')
+                if (hash < safe.lastIndex) append(REDACTED)
+            }
         }
     }
+
+    // Everything before the last '@' of the authority, which ends at the first '/', '?' or '#'.
+    private fun redactUserInfo(url: String): String {
+        val separator = url.indexOf("://")
+        if (separator < 0) return url
+        val scheme = url.substring(0, separator).trimStart()
+        if (!scheme.all(::isSchemeCharacter) || scheme.none(::isAsciiLetter)) return url
+        val start = separator + 3
+        val end = url.indexOfAny(charArrayOf('/', '?', '#'), start).let { if (it < 0) url.length else it }
+        val at = url.lastIndexOf('@', end - 1)
+        return if (at < start) url else url.substring(0, start) + REDACTED + url.substring(at)
+    }
+
+    // One '&'-separated part of a query. A name also starts after ';' or '?'.
+    private fun redactPart(part: String): String {
+        var name = 0
+        part.forEachIndexed { index, character ->
+            if (character == ';' || character == '?') {
+                name = index + 1
+            } else if (character == '=' && name >= 0) {
+                val raw = part.substring(name, index)
+                val key = runCatching { URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw)
+                if (isSensitiveParameter(key)) return part.substring(0, index + 1) + REDACTED
+                // Now in a value: no name until the next delimiter.
+                name = -1
+            }
+        }
+        return part
+    }
+
+    private fun isAsciiLetter(character: Char): Boolean = character in 'a'..'z' || character in 'A'..'Z'
+
+    private fun isSchemeCharacter(character: Char): Boolean =
+        isAsciiLetter(character) || character in '0'..'9' || character == '+' || character == '.' || character == '-'
+
+    private fun endsUrl(character: Char): Boolean = character.isWhitespace() || character in "\"'<>"
 }

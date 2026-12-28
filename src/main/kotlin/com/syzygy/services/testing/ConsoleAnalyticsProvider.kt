@@ -48,8 +48,8 @@ class ConsoleAnalyticsProvider(
 
     override fun track(event: AnalyticsEvent) {
         log {
-            "[Analytics] event=${event.name} props=${RedactionPolicy.redactValues(event.properties)} " +
-                "ts=${event.timestamp.millisecondsSinceEpoch}"
+            "[Analytics] event=${RedactionPolicy.redactText(event.name)} " +
+                "props=${RedactionPolicy.redactValues(event.properties)} ts=${event.timestamp.millisecondsSinceEpoch}"
         }
     }
 

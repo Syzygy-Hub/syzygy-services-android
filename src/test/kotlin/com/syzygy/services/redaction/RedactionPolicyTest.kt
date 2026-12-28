@@ -20,7 +20,7 @@ class RedactionPolicyTest {
     @Test
     fun `URL userinfo, query and fragment are redacted`() {
         assertEquals(
-            "https://<redacted>@h.com/p?access%5Ftoken=<redacted>&page=1#id_token=<redacted>",
+            "https://<redacted>@h.com/p?access%5Ftoken=<redacted>&page=1#<redacted>",
             RedactionPolicy.redactUrl("https://u:pw@h.com/p?access%5Ftoken=abc&page=1#id_token=zzz"),
         )
         assertEquals("https://h.com/a@b", RedactionPolicy.redactUrl("https://h.com/a@b"))
@@ -62,25 +62,62 @@ class RedactionPolicyTest {
     @Test
     fun `key and sig are redacted only in URL parameters`() {
         assertEquals(
-            "https://h.com/?KEY=<redacted>&s_ig=<redacted>&keys=c#key=<redacted>&sig=<redacted>",
+            "https://h.com/?KEY=<redacted>&s_ig=<redacted>&keys=c#<redacted>",
             RedactionPolicy.redactUrl("https://h.com/?KEY=a&s_ig=b&keys=c#key=d&sig=e"),
         )
         assertEquals(mapOf("key" to "a", "sig" to "b"), RedactionPolicy.redactMap(mapOf("key" to "a", "sig" to "b")))
     }
 
+    // The shared table: the same pairs are tested on all four platforms.
+    private val pairs =
+        listOf(
+            "https://user:pw@h.test/p" to "https://<redacted>@h.test/p",
+            "https://a@b@h.test/" to "https://<redacted>@h.test/",
+            "https://h.test/a@b?x=1" to "https://h.test/a@b?x=1",
+            "https://h.test?email=a@b.com" to "https://h.test?email=<redacted>",
+            "https://h.test/p?token=abc&page=2" to "https://h.test/p?token=<redacted>&page=2",
+            "https://h.test/p?ids=1,2&key=k1&sig=s1" to "https://h.test/p?ids=1,2&key=<redacted>&sig=<redacted>",
+            "https://h.test/p?a=1;token=x" to "https://h.test/p?a=1;token=<redacted>",
+            "https://h.test/p?access%5Ftoken=x" to "https://h.test/p?access%5Ftoken=<redacted>",
+            "https://h.test/p?q=a+b&flag" to "https://h.test/p?q=a+b&flag",
+            "https://h.test/#/cb?token=x" to "https://h.test/#<redacted>",
+            "https://h.test/#" to "https://h.test/#",
+            "Failed GET https://h.test/p?api_key=abc (500)" to
+                "Failed GET https://h.test/p?api_key=<redacted> (500)",
+            "\"https://h.test/p?password=a,b}c\" done" to "\"https://h.test/p?password=<redacted>\" done",
+            "from https://a.test/?otp=1 to wss://u@b.test/x" to
+                "from https://a.test/?otp=<redacted> to wss://<redacted>@b.test/x",
+            "1https://h.test/?token=x" to "1https://h.test/?token=<redacted>",
+            "no url: token=abc" to "no url: token=abc",
+        )
+
     @Test
-    fun `a secret after a question mark inside a fragment is hidden`() {
-        val cases =
-            mapOf(
-                "https://h/#/cb?token=x" to "https://h/#/cb?token=<redacted>",
-                "https://h/#/cb?page=1&sig=s" to "https://h/#/cb?page=1&sig=<redacted>",
-                "https://h/#/cb?key=k" to "https://h/#/cb?key=<redacted>",
-                "https://h/#next=/cb?access%5Ftoken=x" to "https://h/#next=/cb?access%5Ftoken=<redacted>",
-                "https://h/#a=1?b=2?pwd=p?q" to "https://h/#a=1?b=2?pwd=<redacted>",
-                "https://h/#token=ab?cd" to "https://h/#token=<redacted>",
-                "https://h/#/cb?page=1" to "https://h/#/cb?page=1",
-            )
-        cases.forEach { (url, expected) -> assertEquals(expected, RedactionPolicy.redactUrl(url), url) }
+    fun `the shared pairs, as text and as logged values`() {
+        pairs.forEach { (input, output) ->
+            assertEquals(output, RedactionPolicy.redactText(input), input)
+            assertEquals(output, RedactionPolicy.redact("note", input), input)
+            assertEquals(mapOf("note" to output), RedactionPolicy.redactMap(mapOf("note" to input)), input)
+        }
+    }
+
+    @Test
+    fun `the shared URL pairs, as logged URLs`() {
+        pairs.filter { (input, _) -> input.startsWith("https://") }.forEach { (input, output) ->
+            assertEquals(output, RedactionPolicy.redactUrl(input), input)
+        }
+    }
+
+    @Test
+    fun `URLs in nested analytics strings are redacted`() {
+        fun nested(url: String): Map<String, AnalyticsValue> {
+            val inner = AnalyticsValue.obj("next" to AnalyticsValue.of(url))
+            return mapOf("a" to AnalyticsValue.list(inner))
+        }
+
+        assertEquals(
+            nested("https://h.test/#<redacted>"),
+            RedactionPolicy.redactValues(nested("https://h.test/#x")),
+        )
     }
 
     @Test
@@ -92,13 +129,17 @@ class RedactionPolicyTest {
         val inputs =
             listOf("a", "a?", "?a", "a://", "@").map(::filled) +
                 ("https://" + filled("abcdefgh")) +
-                listOf("?", "?a=", "a=?", "=").map { "https://h/#" + filled(it) }
+                listOf("?", "?a=", "a=?", "=").map { "https://h/#" + filled(it) } +
+                listOf("?", "?a=", "a=;", "&", "@").map { "https://h/?" + filled(it) } +
+                listOf("://", "1://", "a:// ", "a://b\"", "https://u@h/?token=x ", "text ").map(::filled)
         inputs.forEach { input ->
             val took =
                 measureTime {
                     RedactionPolicy.redactUrl(input)
                     RedactionPolicy.redactUrl("see $input")
                     RedactionPolicy.redact(input, input)
+                    RedactionPolicy.redactText(input)
+                    RedactionPolicy.redactText("see $input now")
                 }
             assertTrue(took < 1.seconds, "${input.take(12)}… took $took")
         }

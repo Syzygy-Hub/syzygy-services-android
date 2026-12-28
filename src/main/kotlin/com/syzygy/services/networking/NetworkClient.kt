@@ -224,7 +224,7 @@ class OkHttpNetworkClient(
             if (!mayRetry || attempt + 1 >= attempts) {
                 logger?.error(
                     "NetworkClient error: ${error.code.rawValue} $safeUrl",
-                    error,
+                    forLog(error),
                     mapOf("attempts" to (attempt + 1).toString(), "url" to safeUrl),
                 )
                 throw error
@@ -238,6 +238,14 @@ class OkHttpNetworkClient(
             attempt++
             if (closed) throw disposedError()
         }
+    }
+
+    // A cause can quote a URL in its message or stack trace; then only redacted text is logged.
+    private fun forLog(error: NetworkError): NetworkError {
+        val trace = error.underlyingError?.stackTraceToString() ?: return error
+        val safe = RedactionPolicy.redactText(trace)
+        if (safe == trace) return error
+        return NetworkError(error.code, error.message, error.severity, RuntimeException(safe))
     }
 
     /** Convenience wrapper for GET requests. */
