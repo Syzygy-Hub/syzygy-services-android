@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [3.5.7] - 2026-12-28
+## [3.5.7] - 2026-12-29
 
 ### Added
 - `AndroidConnectivityProvider`, the Foundation `ConnectivityProvider`; the manifest adds `ACCESS_NETWORK_STATE`
@@ -15,9 +15,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `JWTAuthProvider`, `AuthenticatedNetworkClient`, `OkHttpNetworkClient`, `NetworkRemoteConfigProvider` and `ConsoleAnalyticsProvider` accept a Foundation `TimeProvider`
 - The limits of the biometric check are documented
 
+### Changed
+- A redirect to another origin drops every header with a sensitive name, not only `Authorization`
+- A sign-in during a refresh returns the newer token, also after a sign-out or while a rejected token is being removed, and a second `refresh()` at that moment joins the running one
+- `ConsoleCrashReporter` stores breadcrumbs and custom keys already redacted, so `getBreadcrumbs()` and `getCustomKeys()` return them redacted
+
 ### Fixed
 - `refresh()` returns only after the new token is stored, and a rejected refresh only after the old one is removed
 - Redaction gives the same output on every platform: the whole URL fragment is hidden, a parameter name may also follow `;` or `?`, and URLs inside logged text, values, error messages, stack traces and breadcrumbs are redacted
+- Redacting a string that already holds `<redacted>` leaves it as it is and still redacts the rest of the URL
 
 ## [3.5.0] - 2026-12-25
 

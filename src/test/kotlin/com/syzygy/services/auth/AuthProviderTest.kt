@@ -535,6 +535,62 @@ class AuthProviderTest {
         }
 
     @Test
+    fun `a sign in while a rejected token is removed returns the new token, to joined callers too`() =
+        runBlocking<Unit> {
+            server.enqueue(MockResponse().setResponseCode(401))
+            val store = GatedStorage()
+            val auth = gatedAuth(store)
+
+            val first = async(Dispatchers.Default) { auth.refresh() }
+            withTimeout(5_000) { store.started.await() }
+            // The old token is already gone here, yet this joins the running refresh.
+            val second = async(Dispatchers.Default) { auth.refresh() }
+            delay(100)
+            assertFalse(second.isCompleted)
+            auth.authenticate(AuthToken("b1", "rb", future()))
+            store.gate.complete(Unit)
+
+            assertEquals("b1", withTimeout(5_000) { first.await() }.accessToken)
+            assertEquals("b1", second.await().accessToken)
+            assertEquals("b1", store.get(ACCESS))
+            assertEquals(1, server.requestCount)
+        }
+
+    @Test
+    fun `a second refresh while a rejected token is removed is rejected as well`() =
+        runBlocking<Unit> {
+            server.enqueue(MockResponse().setResponseCode(401))
+            val store = GatedStorage()
+            val auth = gatedAuth(store)
+
+            val first = async(Dispatchers.Default) { runCatching { auth.refresh() } }
+            withTimeout(5_000) { store.started.await() }
+            val second = async(Dispatchers.Default) { runCatching { auth.refresh() } }
+            delay(100)
+            store.gate.complete(Unit)
+
+            assertIs<AuthError.RefreshRejected>(withTimeout(5_000) { first.await() }.exceptionOrNull())
+            assertIs<AuthError.RefreshRejected>(second.await().exceptionOrNull())
+            assertEquals(1, server.requestCount)
+        }
+
+    @Test
+    fun `sign out then sign in during a refresh returns the newer token`() =
+        runBlocking<Unit> {
+            server.enqueue(body("""{"access_token":"a2"}""").setBodyDelay(200, TimeUnit.MILLISECONDS))
+            val auth = signedIn()
+
+            val refresh = async(Dispatchers.Default) { auth.refresh() }
+            server.takeRequest()
+            auth.signOut()
+            auth.authenticate(AuthToken("b1", "rb", future()))
+
+            assertEquals("b1", withTimeout(5_000) { refresh.await() }.accessToken)
+            auth.awaitPendingWrites()
+            assertEquals("b1", storage.get(ACCESS))
+        }
+
+    @Test
     fun `sign out during the write still wins`() =
         runBlocking<Unit> {
             server.enqueue(body("""{"access_token":"a2"}"""))

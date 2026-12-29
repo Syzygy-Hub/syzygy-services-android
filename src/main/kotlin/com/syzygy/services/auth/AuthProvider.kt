@@ -132,7 +132,6 @@ class JWTAuthProvider(
     // All guarded by lock. generation counts authenticate() and signOut() calls.
     private var token: AuthToken? = null
     private var generation = 0L
-    private var signedOutAt = 0L
     private var flight: Flight? = null
     private var lastWrite: Job? = null
 
@@ -161,7 +160,6 @@ class JWTAuthProvider(
     override fun signOut() {
         synchronized(lock) {
             generation++
-            signedOutAt = generation
             apply(null, AuthState.Unauthenticated)
             delete()
         }
@@ -174,16 +172,21 @@ class JWTAuthProvider(
      * storage, and a rejected refresh throws only after the stored token has been
      * removed. A failed write is logged and the token is still returned.
      *
+     * A call made while a refresh is still writing or removing a token joins it and gets
+     * its result. If [authenticate] is called before the refresh ends, also after a
+     * [signOut] or while a rejected token is being removed, the newer token is returned.
+     *
      * @throws AuthError
      */
     override suspend fun refresh(): AuthToken {
         restore()
         val current =
             synchronized(lock) {
-                val refreshToken = token?.refreshToken
-                val config = refreshConfig
-                if (refreshToken == null || config == null) throw AuthError.RefreshNotConfigured()
+                // Joined first: a rejected refresh has already dropped the token while it is still running.
                 flight?.takeIf { it.generation == generation } ?: run {
+                    val refreshToken = token?.refreshToken
+                    val config = refreshConfig
+                    if (refreshToken == null || config == null) throw AuthError.RefreshNotConfigured()
                     val startedAt = generation
                     val result =
                         scope.async(start = CoroutineStart.LAZY) { perform(config, refreshToken, startedAt) }
@@ -248,15 +251,13 @@ class JWTAuthProvider(
         }
 
         try {
-            val (write, rejected) =
-                synchronized(lock) { settle(refreshed, failure, startedAt) }
-            // Joined outside the lock, so authenticate() and signOut() are not held up.
-            write?.join()
-            if (rejected != null) throw AuthError.RefreshRejected(rejected)
+            val rejected = synchronized(lock) { settle(refreshed, failure, startedAt) }
+            // Waited for outside the lock, so authenticate() and signOut() are not held up.
+            // It covers the write of a token signed in while this refresh was running.
+            awaitPendingWrites()
             return synchronized(lock) {
-                // A sign-out during the write wins; its delete is queued behind it.
-                if (signedOutAt > startedAt) throw AuthError.RefreshCancelled()
-                token ?: throw AuthError.RefreshCancelled()
+                // No token here means a sign-out, unless the server rejected the refresh.
+                token ?: throw rejected?.let { AuthError.RefreshRejected(it) } ?: AuthError.RefreshCancelled()
             }
         } finally {
             // Cleared only now, so callers arriving during the write share this refresh.
@@ -264,35 +265,30 @@ class JWTAuthProvider(
         }
     }
 
-    private class Settled(
-        val write: Job?,
-        val rejectedStatus: Int? = null,
-    ) {
-        operator fun component1() = write
-
-        operator fun component2() = rejectedStatus
-    }
-
-    // Called with lock held. Applies the answer and queues the storage change to wait for.
+    // Called with lock held. Applies the answer, queues the storage change and returns
+    // the status when the server rejected the refresh.
     private fun settle(
         refreshed: AuthToken?,
         failure: Exception?,
         startedAt: Long,
-    ): Settled {
-        if (signedOutAt > startedAt) throw AuthError.RefreshCancelled()
+    ): Int? {
+        // authenticate() or signOut() happened meanwhile; the answer no longer applies.
+        if (generation != startedAt) {
+            if (token == null) throw AuthError.RefreshCancelled()
+            return null
+        }
         val current = token ?: throw AuthError.RefreshCancelled()
-        if (generation != startedAt) return Settled(lastWrite)
 
         if (refreshed != null) {
             apply(refreshed, AuthState.Authenticated(refreshed))
             persist(refreshed)
-            return Settled(lastWrite)
+            return null
         }
         val status = (failure as? NetworkError)?.statusCode
         if (status == 400 || status == 401) {
             apply(null, AuthState.Unauthenticated)
             delete()
-            return Settled(lastWrite, status)
+            return status
         }
         _state.value = if (isExpired(current)) AuthState.Expired(current) else AuthState.Authenticated(current)
         throw failure?.let { AuthError.RefreshFailed(it) } ?: AuthError.RefreshResponseInvalid()

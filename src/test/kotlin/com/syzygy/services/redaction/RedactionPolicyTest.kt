@@ -82,6 +82,7 @@ class RedactionPolicyTest {
             "https://h.test/p?q=a+b&flag" to "https://h.test/p?q=a+b&flag",
             "https://h.test/#/cb?token=x" to "https://h.test/#<redacted>",
             "https://h.test/#" to "https://h.test/#",
+            "https://h.test/p?token=<redacted>" to "https://h.test/p?token=<redacted>",
             "Failed GET https://h.test/p?api_key=abc (500)" to
                 "Failed GET https://h.test/p?api_key=<redacted> (500)",
             "\"https://h.test/p?password=a,b}c\" done" to "\"https://h.test/p?password=<redacted>\" done",
@@ -105,6 +106,22 @@ class RedactionPolicyTest {
         pairs.filter { (input, _) -> input.startsWith("https://") }.forEach { (input, output) ->
             assertEquals(output, RedactionPolicy.redactUrl(input), input)
         }
+    }
+
+    @Test
+    fun `a URL on its own is not ended by a space, and redacting twice changes nothing`() {
+        assertEquals(
+            "https://h.test/p?password=<redacted>",
+            RedactionPolicy.redactUrl("https://h.test/p?password=correct horse"),
+        )
+        val redacted = "https://<redacted>@h.test/p?token=<redacted>&page=2#<redacted>"
+        assertEquals(redacted, RedactionPolicy.redactUrl(redacted))
+        assertEquals("see $redacted now", RedactionPolicy.redactText("see $redacted now"))
+        // The marker does not end the URL, so what follows it is still redacted.
+        assertEquals(
+            "https://<redacted>@h.test/p?token=<redacted>",
+            RedactionPolicy.redactText("https://<redacted>@h.test/p?token=abc"),
+        )
     }
 
     @Test

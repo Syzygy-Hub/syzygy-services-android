@@ -23,7 +23,8 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
  * before sending, and a 401 is answered by one refresh and one resend.
  *
  * [base] performs the request. It must drop `Authorization` when it follows a
- * redirect to another host, as [OkHttpNetworkClient] does, and its interceptors
+ * redirect to another host, as [OkHttpNetworkClient] does (it drops every sensitive
+ * header on a redirect to another origin), and its interceptors
  * must not move a request to another host. [base] is not disposed by this class.
  *
  * Whether a token has expired is judged by the [TimeProvider] given here, else by

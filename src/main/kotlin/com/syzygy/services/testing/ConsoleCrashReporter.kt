@@ -55,11 +55,11 @@ class ConsoleCrashReporter : CrashReporter {
     ) {
         val cls = error::class.simpleName
         val msg = error.message?.let(RedactionPolicy::redactText)
-        val crumbs = redactedBreadcrumbs()
+        val crumbs = getBreadcrumbs()
         val redactedUser = userId?.let { RedactionPolicy.redact("userId", it) }
         logger(
             "[CrashReporter] NON_FATAL error=$cls message=$msg metadata=${RedactionPolicy.redactMap(metadata)} " +
-                "user=$redactedUser keys=${RedactionPolicy.redactMap(customKeys)} breadcrumbs=$crumbs",
+                "user=$redactedUser keys=$customKeys breadcrumbs=$crumbs",
         )
     }
 
@@ -72,12 +72,12 @@ class ConsoleCrashReporter : CrashReporter {
         message: String,
         metadata: Map<String, String>,
     ) {
-        val crumbs = redactedBreadcrumbs()
+        val crumbs = getBreadcrumbs()
         val redactedUser = userId?.let { RedactionPolicy.redact("userId", it) }
         logger(
             "[CrashReporter] FATAL message=${RedactionPolicy.redactText(message)} " +
                 "metadata=${RedactionPolicy.redactMap(metadata)} user=$redactedUser " +
-                "keys=${RedactionPolicy.redactMap(customKeys)} breadcrumbs=$crumbs",
+                "keys=$customKeys breadcrumbs=$crumbs",
         )
     }
 
@@ -97,10 +97,10 @@ class ConsoleCrashReporter : CrashReporter {
         key: String,
         value: String,
     ) {
-        customKeys[key] = value
+        customKeys[key] = RedactionPolicy.redact(key, value)
     }
 
-    /** Returns a snapshot of the currently stored custom keys (for inspection in tests). */
+    /** Returns a snapshot of the custom keys, redacted as they are stored (for inspection in tests). */
     fun getCustomKeys(): Map<String, String> = customKeys.toMap()
 
     /** Returns the currently configured user ID. */
@@ -119,16 +119,15 @@ class ConsoleCrashReporter : CrashReporter {
         message: String,
         metadata: Map<String, String>?,
     ) {
+        val crumb =
+            Breadcrumb(RedactionPolicy.redactText(message), metadata?.let(RedactionPolicy::redactMap))
         synchronized(breadcrumbs) {
             if (breadcrumbs.size >= MAX_BREADCRUMBS) {
                 breadcrumbs.removeFirst()
             }
-            breadcrumbs.addLast(Breadcrumb(message, metadata))
+            breadcrumbs.addLast(crumb)
         }
-        logger(
-            "[CrashReporter] BREADCRUMB message=${RedactionPolicy.redactText(message)} " +
-                "metadata=${metadata?.let { RedactionPolicy.redactMap(it) }}",
-        )
+        logger("[CrashReporter] BREADCRUMB message=${crumb.message} metadata=${crumb.metadata}")
     }
 
     /** Removes all stored breadcrumbs. */
@@ -138,15 +137,7 @@ class ConsoleCrashReporter : CrashReporter {
         }
     }
 
-    private fun redactedBreadcrumbs(): List<Breadcrumb> =
-        getBreadcrumbs().map { crumb ->
-            Breadcrumb(
-                RedactionPolicy.redactText(crumb.message),
-                crumb.metadata?.let(RedactionPolicy::redactMap),
-            )
-        }
-
-    /** Returns a snapshot of all stored breadcrumbs in chronological order (for inspection in tests). */
+    /** Returns a snapshot of all breadcrumbs, redacted, in chronological order (for inspection in tests). */
     fun getBreadcrumbs(): List<Breadcrumb> =
         synchronized(breadcrumbs) {
             breadcrumbs.toList()

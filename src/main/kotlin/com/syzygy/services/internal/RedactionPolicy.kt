@@ -100,7 +100,8 @@ internal object RedactionPolicy {
 
     /**
      * Redacts every URL inside [text]: a scheme, `://` and everything up to white space,
-     * a quote, `<` or `>`. The rest of the text is kept. Takes linear time.
+     * a quote, `<` or `>`. An existing [REDACTED] is part of the URL, so redacting twice
+     * changes nothing. The rest of the text is kept. Takes linear time.
      */
     fun redactText(text: String): String {
         val result = StringBuilder()
@@ -114,7 +115,15 @@ internal object RedactionPolicy {
             while (start < separator && !isAsciiLetter(text[start])) start++
             var end = separator + 3
             if (start < separator) {
-                while (end < text.length && !endsUrl(text[end])) end++
+                while (end < text.length) {
+                    if (text.startsWith(REDACTED, end)) {
+                        end += REDACTED.length
+                    } else if (endsUrl(text[end])) {
+                        break
+                    } else {
+                        end++
+                    }
+                }
                 result.append(text, copied, start).append(redactUrl(text.substring(start, end)))
                 copied = end
             }
@@ -123,7 +132,10 @@ internal object RedactionPolicy {
         return if (copied == 0) text else result.append(text, copied, text.length).toString()
     }
 
-    /** Redacts userinfo, the values of sensitive query parameters and the whole fragment of one URL. */
+    /**
+     * Redacts userinfo, the values of sensitive query parameters and the whole fragment of one URL.
+     * The whole string is the URL: a space or a quote does not end it.
+     */
     fun redactUrl(url: String): String {
         val safe = redactUserInfo(url)
         val hash = safe.indexOf('#')

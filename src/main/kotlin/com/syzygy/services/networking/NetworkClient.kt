@@ -12,6 +12,7 @@ import com.syzygyhub.foundation.primitives.time.TimeProvider
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.HttpUrl
 import okhttp3.Interceptor
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
@@ -73,6 +74,39 @@ private val noHiddenRetry =
         if (replacement == null) response else response.newBuilder().header("Retry-After", replacement).build()
     }
 
+// Set once per call, after the app's interceptors, so it holds the address the request is sent to.
+private class Origin(
+    val url: HttpUrl,
+    // Only these are dropped: cookies from the client's jar and proxy credentials are added later.
+    val sensitiveHeaders: List<String>,
+) {
+    // Stays true: a redirect back to the first origin does not get the headers again.
+    @Volatile
+    var left = false
+}
+
+private val rememberOrigin =
+    Interceptor { chain ->
+        val request = chain.request()
+        val origin = Origin(request.url, request.headers.names().filter(RedactionPolicy::isSensitive))
+        chain.proceed(request.newBuilder().tag(Origin::class.java, origin).build())
+    }
+
+// OkHttp follows redirects itself and drops only Authorization; this drops every sensitive header.
+private val dropOnOtherOrigin =
+    Interceptor { chain ->
+        val request = chain.request()
+        val origin = request.tag(Origin::class.java)
+        if (origin != null && !request.url.sameOrigin(origin.url)) origin.left = true
+        if (origin?.left != true) return@Interceptor chain.proceed(request)
+        val safe = request.newBuilder()
+        origin.sensitiveHeaders.forEach { safe.removeHeader(it) }
+        chain.proceed(safe.build())
+    }
+
+private fun HttpUrl.sameOrigin(other: HttpUrl): Boolean =
+    scheme == other.scheme && host == other.host && port == other.port
+
 private class OneShotBody(
     private val body: RequestBody,
 ) : RequestBody() {
@@ -96,6 +130,10 @@ private fun isRetryable(request: NetworkRequest): Boolean =
  * PUT, DELETE or carries an `Idempotency-Key` header, and only after a transport
  * failure, a timeout or status 408, 429, 500, 502, 503 or 504. Any final non-2xx
  * response throws a [NetworkError].
+ *
+ * On a redirect to another origin (scheme, host or port), every header with a
+ * sensitive name (the redaction list: `Authorization`, `Cookie`, `X-Api-Key` and
+ * so on) is dropped. Cookies from the client's own cookie jar are still sent.
  *
  * @param timeouts Socket timeouts, used only when [client] is `null`.
  * @param interceptors [RequestInterceptor]s applied in order.
@@ -136,6 +174,8 @@ class OkHttpNetworkClient(
                 .writeTimeout(timeouts.writeSeconds, TimeUnit.SECONDS)
         )
             .addNetworkInterceptor(noHiddenRetry)
+            .addInterceptor(rememberOrigin)
+            .addNetworkInterceptor(dropOnOtherOrigin)
             .build()
 
     private val calls: MutableSet<Call> = Collections.newSetFromMap(ConcurrentHashMap<Call, Boolean>())
