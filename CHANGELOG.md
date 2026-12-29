@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - `refresh()` returns only after the new token is stored, and a rejected refresh only after the old one is removed
 - Redaction gives the same output on every platform: the whole URL fragment is hidden, a parameter name may also follow `;` or `?`, and URLs inside logged text, values, error messages, stack traces and breadcrumbs are redacted
+- A logged string that starts with a URL is first redacted as one URL, so the rest of a secret with a space or a quote in it is no longer logged
 - Redacting a string that already holds `<redacted>` leaves it as it is and still redacts the rest of the URL
 
 ## [3.5.0] - 2026-12-25

@@ -92,12 +92,45 @@ class RedactionPolicyTest {
             "no url: token=abc" to "no url: token=abc",
         )
 
+    // The shared table for logged strings that start with a URL.
+    private val startingWithUrl =
+        listOf(
+            "https://h.test/p?password=correct horse" to "https://h.test/p?password=<redacted>",
+            "https://h.test/p?password=a b&page=2" to "https://h.test/p?password=<redacted>&page=2",
+            "https://user:my pass@h.test/p" to "https://<redacted>@h.test/p",
+            "https://a.test/x then https://u:p@b.test/y" to "https://a.test/x then https://<redacted>@b.test/y",
+            "https://h.test/p?page=2 returned 500" to "https://h.test/p?page=2 returned 500",
+            "  https://h.test/?token=a b" to "  https://h.test/?token=<redacted>",
+        )
+
     @Test
     fun `the shared pairs, as text and as logged values`() {
-        pairs.forEach { (input, output) ->
+        (pairs + startingWithUrl).forEach { (input, output) ->
+            assertEquals(output, RedactionPolicy.redactText(output), output)
             assertEquals(output, RedactionPolicy.redactText(input), input)
             assertEquals(output, RedactionPolicy.redact("note", input), input)
             assertEquals(mapOf("note" to output), RedactionPolicy.redactMap(mapOf("note" to input)), input)
+        }
+    }
+
+    @Test
+    fun `text that starts with anything else still ends a URL at a space or quote`() {
+        listOf("see ", "1", "\"", "://").forEach { before ->
+            assertEquals(
+                "${before}https://h.test/?token=<redacted> b",
+                RedactionPolicy.redactText("${before}https://h.test/?token=a b"),
+            )
+        }
+    }
+
+    @Test
+    fun `strings that start with a URL are redacted in nested analytics values`() {
+        startingWithUrl.forEach { (input, output) ->
+            fun nested(text: String): Map<String, AnalyticsValue> {
+                val inner = AnalyticsValue.obj("next" to AnalyticsValue.of(text))
+                return mapOf("a" to AnalyticsValue.list(inner, AnalyticsValue.of(text)), "b" to AnalyticsValue.of(text))
+            }
+            assertEquals(nested(output), RedactionPolicy.redactValues(nested(input)), input)
         }
     }
 
@@ -148,6 +181,10 @@ class RedactionPolicyTest {
                 ("https://" + filled("abcdefgh")) +
                 listOf("?", "?a=", "a=?", "=").map { "https://h/#" + filled(it) } +
                 listOf("?", "?a=", "a=;", "&", "@").map { "https://h/?" + filled(it) } +
+                listOf(" ", "a b", "https://", "&token= ", ";token= ", "@ ")
+                    .map { "https://h.test/?token=" + filled(it) } +
+                listOf(" ", "https://", " https://", "https://h.test/?token= ").map(::filled) +
+                (filled(" ") + "https://h.test/?token=a b") +
                 listOf("://", "1://", "a:// ", "a://b\"", "https://u@h/?token=x ", "text ").map(::filled)
         inputs.forEach { input ->
             val took =

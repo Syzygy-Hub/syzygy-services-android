@@ -282,9 +282,9 @@ class OkHttpNetworkClient(
 
     // A cause can quote a URL in its message or stack trace; then only redacted text is logged.
     private fun forLog(error: NetworkError): NetworkError {
-        val trace = error.underlyingError?.stackTraceToString() ?: return error
-        val safe = RedactionPolicy.redactText(trace)
-        if (safe == trace) return error
+        val cause = error.underlyingError ?: return error
+        val safe = RedactionPolicy.redactTrace(cause)
+        if (safe == cause.stackTraceToString()) return error
         return NetworkError(error.code, error.message, error.severity, RuntimeException(safe))
     }
 

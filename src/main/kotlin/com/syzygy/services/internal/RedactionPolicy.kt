@@ -2,6 +2,8 @@ package com.syzygy.services.internal
 
 import com.syzygyhub.foundation.contracts.analytics.AnalyticsValue
 import java.net.URLDecoder
+import java.util.Collections
+import java.util.IdentityHashMap
 
 /** The one redaction list and helper for headers, URLs, analytics and crash data. */
 internal object RedactionPolicy {
@@ -100,10 +102,41 @@ internal object RedactionPolicy {
 
     /**
      * Redacts every URL inside [text]: a scheme, `://` and everything up to white space,
-     * a quote, `<` or `>`. An existing [REDACTED] is part of the URL, so redacting twice
-     * changes nothing. The rest of the text is kept. Takes linear time.
+     * a quote, `<` or `>`. A [text] that starts with a URL is first redacted as one URL, so
+     * a space in a secret does not end it. An existing [REDACTED] is part of the URL, so
+     * redacting twice changes nothing. The rest of the text is kept. Takes linear time.
      */
-    fun redactText(text: String): String {
+    fun redactText(text: String): String = redactUrlsIn(if (startsWithUrl(text)) redactUrl(text) else text)
+
+    /** The stack trace of [error], redacted; a message in it that starts with a URL counts as text of its own. */
+    fun redactTrace(error: Throwable): String {
+        val messages = mutableSetOf<String>()
+        val seen = Collections.newSetFromMap(IdentityHashMap<Throwable, Boolean>())
+        val left = ArrayDeque(listOf(error))
+        while (left.isNotEmpty()) {
+            val next = left.removeFirst()
+            if (!seen.add(next)) continue
+            next.message?.takeIf(::startsWithUrl)?.let(messages::add)
+            next.cause?.let(left::add)
+            left.addAll(next.suppressed)
+        }
+        // Longest first, so a message inside another one does not split it.
+        val trace =
+            messages.sortedByDescending { it.length }
+                .fold(error.stackTraceToString()) { text, message -> text.replace(message, redactText(message)) }
+        return redactUrlsIn(trace)
+    }
+
+    // After any white space: a letter, more scheme characters, then "://".
+    private fun startsWithUrl(text: String): Boolean {
+        val start = text.indexOfFirst { !it.isWhitespace() }
+        if (start < 0 || !isAsciiLetter(text[start])) return false
+        var end = start
+        while (end < text.length && isSchemeCharacter(text[end])) end++
+        return text.startsWith("://", end)
+    }
+
+    private fun redactUrlsIn(text: String): String {
         val result = StringBuilder()
         var copied = 0
         var search = 0
