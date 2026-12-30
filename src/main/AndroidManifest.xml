@@ -3,6 +3,4 @@
     <!-- For AndroidConnectivityProvider. -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
-    <!-- Only for reading fingerprint availability on API 28, which has no BiometricManager. -->
-    <uses-permission android:name="android.permission.USE_FINGERPRINT" android:maxSdkVersion="28" />
 </manifest>
