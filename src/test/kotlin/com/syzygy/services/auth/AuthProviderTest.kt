@@ -5,6 +5,9 @@ import com.syzygy.services.support.SpyLogger
 import com.syzygy.services.testing.InMemoryStorageProvider
 import com.syzygyhub.foundation.contracts.auth.AuthState
 import com.syzygyhub.foundation.contracts.auth.AuthToken
+import com.syzygyhub.foundation.contracts.network.NetworkClientProtocol
+import com.syzygyhub.foundation.contracts.network.NetworkRequest
+import com.syzygyhub.foundation.contracts.network.NetworkResponse
 import com.syzygyhub.foundation.contracts.storage.StorageKey
 import com.syzygyhub.foundation.contracts.storage.StorageProvider
 import com.syzygyhub.foundation.errors.SyzygyErrorCode
@@ -651,5 +654,37 @@ class AuthProviderTest {
             val later = JWTAuthProvider(clock, storage, config())
             later.restore()
             assertIs<AuthState.Expired>(later.state.value)
+        }
+
+    @Test
+    fun `the refresh token is sent over https, or http to this device, only`() =
+        runBlocking<Unit> {
+            val sent = mutableListOf<String>()
+            val client =
+                object : NetworkClientProtocol {
+                    override suspend fun execute(request: NetworkRequest): NetworkResponse {
+                        sent += request.url
+                        return NetworkResponse(200, """{"access_token":"a2"}""".toByteArray(), emptyMap())
+                    }
+
+                    override fun dispose() = Unit
+                }
+
+            suspend fun refresh(endpoint: String): AuthToken {
+                val auth = JWTAuthProvider(InMemoryStorageProvider(), TokenRefreshConfig(endpoint), client)
+                auth.authenticate(AuthToken("a1", "r1"))
+                return auth.refresh()
+            }
+
+            val refused = listOf("http://api.example.com/t", "http://10.0.2.2/t", "http://localhost.evil.test/t")
+            refused.forEach { endpoint ->
+                val error = assertFailsWith<AuthError.RefreshFailed> { refresh(endpoint) }
+                assertEquals("insecure_url", error.code.rawValue)
+            }
+            assertTrue(sent.isEmpty())
+
+            val allowed = listOf("https://api.example.com/t", "http://localhost:8080/t", "http://127.0.0.1/t")
+            allowed.forEach { assertEquals("a2", refresh(it).accessToken) }
+            assertEquals(allowed, sent)
         }
 }

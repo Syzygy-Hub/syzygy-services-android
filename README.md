@@ -106,7 +106,7 @@ scope.launch {
 }
 ```
 
-`refresh()` posts `grant_type=refresh_token` and never follows a redirect. It returns only after the new token is stored (a failed write is logged and the token still returned), and a rejected refresh throws only after the old token is removed. Calls made while a refresh is running share one request. A sign-in or sign-out during it wins: only the calls that joined before the new sign-in get the newer token or `cancelled`. A `refresh()` made after a new sign-in starts its own refresh and does not join the old one. Only HTTP 400 or 401 signs the user out; network errors, timeouts, other statuses and unreadable responses keep the token. It throws `AuthError`.
+`refresh()` posts `grant_type=refresh_token` and never follows a redirect. The endpoint must be `https`; `http` works only for a development server on `localhost` or `127.0.0.1`, and any other `http` address fails with code `insecure_url` before anything is sent. It returns only after the new token is stored (a failed write is logged and the token still returned), and a rejected refresh throws only after the old token is removed. Calls made while a refresh is running share one request. A sign-in or sign-out during it wins: only the calls that joined before the new sign-in get the newer token or `cancelled`. A `refresh()` made after a new sign-in starts its own refresh and does not join the old one. Only HTTP 400 or 401 signs the user out; network errors, timeouts, other statuses and unreadable responses keep the token. It throws `AuthError`.
 
 ### HTTP
 
@@ -226,7 +226,7 @@ subscription.unsubscribe()
 ### Device and remote config
 
 ```kotlin
-val device = AndroidDeviceProvider(context) // appVersion is your app's version
+val device = AndroidDeviceProvider(context) // appVersion is your app's version; isEmulator knows current emulators
 val storage = SharedPreferencesStorageProvider(context) // non-sensitive values only
 val config = NetworkRemoteConfigProvider(
     networkClient = OkHttpNetworkClient(),

@@ -18,6 +18,7 @@ import com.syzygyhub.foundation.contracts.network.NetworkRequest
 import com.syzygyhub.foundation.contracts.network.NetworkResponse
 import com.syzygyhub.foundation.contracts.storage.StorageKey
 import com.syzygyhub.foundation.contracts.storage.StorageProvider
+import com.syzygyhub.foundation.errors.SyzygyErrorCode
 import com.syzygyhub.foundation.primitives.time.SystemTimeProvider
 import com.syzygyhub.foundation.primitives.time.SyzygyTimestamp
 import com.syzygyhub.foundation.primitives.time.TimeProvider
@@ -33,12 +34,14 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.net.URLEncoder
 import java.util.Base64
 
 private val ACCESS_TOKEN_KEY = StorageKey.string("auth.access_token")
 private val REFRESH_TOKEN_KEY = StorageKey.string("auth.refresh_token")
 private val EXPIRES_AT_KEY = StorageKey.long("auth.expires_at")
+private val DEVELOPMENT_HOSTS = setOf("localhost", "127.0.0.1")
 
 /**
  * Reads the `exp` claim (Unix seconds) of a JWT without verifying the signature.
@@ -296,8 +299,17 @@ class JWTAuthProvider(
 
     // A redirect could carry the refresh token to another host.
     private suspend fun sendRefresh(request: NetworkRequest): NetworkResponse {
+        if (isInsecure(request.url)) {
+            throw NetworkError(SyzygyErrorCode("insecure_url"), "A refresh token is sent over https only")
+        }
         val plain = client
         return if (plain is OkHttpNetworkClient) plain.executeWithoutRedirects(request) else plain.execute(request)
+    }
+
+    // Plain http is for a development server on this device only.
+    private fun isInsecure(url: String): Boolean {
+        val parsed = url.toHttpUrlOrNull() ?: return false
+        return !parsed.isHttps && parsed.host !in DEVELOPMENT_HOSTS
     }
 
     private fun refreshRequest(

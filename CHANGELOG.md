@@ -18,12 +18,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - A redirect to another origin drops every header with a sensitive name, not only `Authorization`
 - A sign-in during a refresh returns the newer token, also after a sign-out or while a rejected token is being removed, and a second `refresh()` at that moment joins the running one
+- A token refresh to an `http` address fails with code `insecure_url` and sends nothing, except to `localhost` or `127.0.0.1`
 - `ConsoleCrashReporter` stores breadcrumbs and custom keys already redacted, so `getBreadcrumbs()` and `getCustomKeys()` return them redacted
 
 ### Fixed
 - `refresh()` returns only after the new token is stored, and a rejected refresh only after the old one is removed
 - Redaction gives the same output on every platform: the whole URL fragment is hidden, a parameter name may also follow `;` or `?`, and URLs inside logged text, values, error messages, stack traces and breadcrumbs are redacted
 - A logged string that starts with a URL is first redacted as one URL, so the rest of a secret with a space or a quote in it is no longer logged
+- `AndroidDeviceProvider.isEmulator` recognises current emulators
 - Redacting a string that already holds `<redacted>` leaves it as it is and still redacts the rest of the URL
 
 ## [3.5.0] - 2026-12-25
