@@ -22,7 +22,11 @@ version = syzygyVersion
 
 android {
     namespace = "com.syzygy.services"
-    compileSdk = 36
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 1
+        }
+    }
 
     defaultConfig {
         minSdk = 29
