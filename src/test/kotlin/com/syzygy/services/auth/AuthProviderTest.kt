@@ -555,6 +555,7 @@ class AuthProviderTest {
 
             assertEquals("b1", withTimeout(5_000) { first.await() }.accessToken)
             assertEquals("b1", second.await().accessToken)
+            auth.awaitPendingWrites()
             assertEquals("b1", store.get(ACCESS))
             assertEquals(1, server.requestCount)
         }
