@@ -1,3 +1,11 @@
+buildscript {
+    repositories {
+        google()
+        mavenCentral()
+    }
+    dependencies { classpath("org.jetbrains.kotlin:kotlin-gradle-plugin:2.4.21") }
+}
+
 // syzygy-services-android — a single-module Android library, published to JitPack
 // as com.github.Syzygy-Hub:syzygy-services-android.
 
@@ -39,6 +47,11 @@ android {
 
 kotlin {
     jvmToolchain(17)
+    coreLibrariesVersion = "2.2.10"
+    compilerOptions {
+        languageVersion.set(org.jetbrains.kotlin.gradle.dsl.KotlinVersion.KOTLIN_2_2)
+        apiVersion.set(org.jetbrains.kotlin.gradle.dsl.KotlinVersion.KOTLIN_2_2)
+    }
 }
 
 dependencies {

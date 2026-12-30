@@ -82,7 +82,7 @@ class PushProviderTest {
 
             assertTrue(push.requestPermission())
             push.registerToken("t1")
-            assertEquals("t1", push.deviceToken)
+            assertEquals<String?>("t1", push.deviceToken)
             push.unregister()
 
             assertNull(push.deviceToken)
