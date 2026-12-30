@@ -21,12 +21,12 @@ Part of the Syzygy cross-platform mobile ecosystem. See the [ecosystem architect
 
 | Platform | Min Version | Package Manager | Status |
 |---|---|---|---|
-| Android | API 26+ | JitPack | ✅ Supported |
+| Android | API 29+ | JitPack | ✅ Supported |
 
 ## Requirements
 
-- An Android project (the artifact is an AAR), `minSdk` 26+
-- Kotlin 2.1+
+- An Android project (the artifact is an AAR), `minSdk` 29+
+- Kotlin 2.2+
 - JDK 17+
 
 ### Dependencies
