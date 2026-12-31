@@ -269,7 +269,8 @@ class AuthProviderTest {
     @Test
     fun `authenticate during refresh keeps the newer token`() =
         runBlocking<Unit> {
-            server.enqueue(MockResponse().setResponseCode(401).setBodyDelay(200, TimeUnit.MILLISECONDS))
+            // A body delay does nothing on a reply without a body.
+            server.enqueue(MockResponse().setResponseCode(401).setHeadersDelay(200, TimeUnit.MILLISECONDS))
             val auth = signedIn()
 
             val refresh = async(Dispatchers.Default) { auth.refresh() }
