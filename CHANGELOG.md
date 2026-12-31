@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [3.5.7] - 2026-12-29
+## [3.5.7] - 2026-12-31
 
 ### Added
 - `AndroidConnectivityProvider`, the Foundation `ConnectivityProvider`; the manifest adds `ACCESS_NETWORK_STATE`
@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The limits of the biometric check are documented
 
 ### Changed
+- Requires Foundation 3.5.7.
 - Built with Kotlin 2.4.21; apps on Kotlin 2.2 or later still compile
 - Minimum Android raised from API 26 to 29. Android 8 and 9 apps must stay on 3.5.0.
 - A redirect to another origin drops every header with a sensitive name, not only `Authorization`

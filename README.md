@@ -31,7 +31,7 @@ Part of the Syzygy cross-platform mobile ecosystem. See the [ecosystem architect
 
 ### Dependencies
 
-- `syzygy-foundation-android` 3.5.0
+- `syzygy-foundation-android` 3.5.7
 - `kotlinx-coroutines-core` 1.9.0
 - OkHttp 4.12.0
 
