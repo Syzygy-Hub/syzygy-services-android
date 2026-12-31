@@ -7,9 +7,12 @@ import com.syzygyhub.foundation.contracts.network.NetworkMethod
 import com.syzygyhub.foundation.contracts.network.NetworkRequest
 import com.syzygyhub.foundation.contracts.network.NetworkResponse
 import com.syzygyhub.foundation.errors.SyzygyErrorCode
+import com.syzygyhub.foundation.primitives.time.SystemTimeProvider
+import com.syzygyhub.foundation.primitives.time.TimeProvider
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.HttpUrl
 import okhttp3.Interceptor
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
@@ -71,6 +74,39 @@ private val noHiddenRetry =
         if (replacement == null) response else response.newBuilder().header("Retry-After", replacement).build()
     }
 
+// Set once per call, after the app's interceptors, so it holds the address the request is sent to.
+private class Origin(
+    val url: HttpUrl,
+    // Only these are dropped: cookies from the client's jar and proxy credentials are added later.
+    val sensitiveHeaders: List<String>,
+) {
+    // Stays true: a redirect back to the first origin does not get the headers again.
+    @Volatile
+    var left = false
+}
+
+private val rememberOrigin =
+    Interceptor { chain ->
+        val request = chain.request()
+        val origin = Origin(request.url, request.headers.names().filter(RedactionPolicy::isSensitive))
+        chain.proceed(request.newBuilder().tag(Origin::class.java, origin).build())
+    }
+
+// OkHttp follows redirects itself and drops only Authorization; this drops every sensitive header.
+private val dropOnOtherOrigin =
+    Interceptor { chain ->
+        val request = chain.request()
+        val origin = request.tag(Origin::class.java)
+        if (origin != null && !request.url.sameOrigin(origin.url)) origin.left = true
+        if (origin?.left != true) return@Interceptor chain.proceed(request)
+        val safe = request.newBuilder()
+        origin.sensitiveHeaders.forEach { safe.removeHeader(it) }
+        chain.proceed(safe.build())
+    }
+
+private fun HttpUrl.sameOrigin(other: HttpUrl): Boolean =
+    scheme == other.scheme && host == other.host && port == other.port
+
 private class OneShotBody(
     private val body: RequestBody,
 ) : RequestBody() {
@@ -95,6 +131,10 @@ private fun isRetryable(request: NetworkRequest): Boolean =
  * failure, a timeout or status 408, 429, 500, 502, 503 or 504. Any final non-2xx
  * response throws a [NetworkError].
  *
+ * On a redirect to another origin (scheme, host or port), every header with a
+ * sensitive name (the redaction list: `Authorization`, `Cookie`, `X-Api-Key` and
+ * so on) is dropped. Cookies from the client's own cookie jar are still sent.
+ *
  * @param timeouts Socket timeouts, used only when [client] is `null`.
  * @param interceptors [RequestInterceptor]s applied in order.
  * @param maxRetries Retries after the first attempt; 0 means exactly one attempt.
@@ -110,6 +150,20 @@ class OkHttpNetworkClient(
     client: OkHttpClient? = null,
 ) : NetworkClientProtocol,
     AutoCloseable {
+    /** Measures the elapsed time in log entries with [timeProvider]. Retry waits still use [backoffClock]. */
+    constructor(
+        timeProvider: TimeProvider,
+        timeouts: TimeoutConfiguration = TimeoutConfiguration(),
+        interceptors: List<RequestInterceptor> = emptyList(),
+        maxRetries: Int = 3,
+        logger: LoggerProtocol? = null,
+        backoffClock: BackoffClock = ExponentialBackoffClock(),
+        client: OkHttpClient? = null,
+    ) : this(timeouts, interceptors, maxRetries, logger, backoffClock, client) {
+        this.timeProvider = timeProvider
+    }
+
+    private var timeProvider: TimeProvider = SystemTimeProvider()
     private val ownsClient = client == null
 
     private val okHttpClient: OkHttpClient =
@@ -120,6 +174,8 @@ class OkHttpNetworkClient(
                 .writeTimeout(timeouts.writeSeconds, TimeUnit.SECONDS)
         )
             .addNetworkInterceptor(noHiddenRetry)
+            .addInterceptor(rememberOrigin)
+            .addNetworkInterceptor(dropOnOtherOrigin)
             .build()
 
     private val calls: MutableSet<Call> = Collections.newSetFromMap(ConcurrentHashMap<Call, Boolean>())
@@ -178,7 +234,7 @@ class OkHttpNetworkClient(
                 .newBuilder()
                 .callTimeout(maxOf(1L, (seconds * 1000).toLong()), TimeUnit.MILLISECONDS)
                 .build()
-        val startMs = System.currentTimeMillis()
+        val startedAt = timeProvider.now()
 
         var attempt = 0
         while (true) {
@@ -190,7 +246,7 @@ class OkHttpNetworkClient(
                         "NetworkClient response: ${response.statusCode} $safeUrl",
                         mapOf(
                             "status_code" to response.statusCode.toString(),
-                            "elapsed_ms" to (System.currentTimeMillis() - startMs).toString(),
+                            "elapsed_ms" to timeProvider.since(startedAt).milliseconds.toString(),
                             "body_size" to response.data.size.toString(),
                         ),
                     )
@@ -208,7 +264,7 @@ class OkHttpNetworkClient(
             if (!mayRetry || attempt + 1 >= attempts) {
                 logger?.error(
                     "NetworkClient error: ${error.code.rawValue} $safeUrl",
-                    error,
+                    forLog(error),
                     mapOf("attempts" to (attempt + 1).toString(), "url" to safeUrl),
                 )
                 throw error
@@ -222,6 +278,14 @@ class OkHttpNetworkClient(
             attempt++
             if (closed) throw disposedError()
         }
+    }
+
+    // A cause can quote a URL in its message or stack trace; then only redacted text is logged.
+    private fun forLog(error: NetworkError): NetworkError {
+        val cause = error.underlyingError ?: return error
+        val safe = RedactionPolicy.redactTrace(cause)
+        if (safe == cause.stackTraceToString()) return error
+        return NetworkError(error.code, error.message, error.severity, RuntimeException(safe))
     }
 
     /** Convenience wrapper for GET requests. */

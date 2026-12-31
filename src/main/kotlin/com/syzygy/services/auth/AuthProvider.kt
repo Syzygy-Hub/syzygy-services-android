@@ -18,7 +18,10 @@ import com.syzygyhub.foundation.contracts.network.NetworkRequest
 import com.syzygyhub.foundation.contracts.network.NetworkResponse
 import com.syzygyhub.foundation.contracts.storage.StorageKey
 import com.syzygyhub.foundation.contracts.storage.StorageProvider
+import com.syzygyhub.foundation.errors.SyzygyErrorCode
+import com.syzygyhub.foundation.primitives.time.SystemTimeProvider
 import com.syzygyhub.foundation.primitives.time.SyzygyTimestamp
+import com.syzygyhub.foundation.primitives.time.TimeProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -31,12 +34,14 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.net.URLEncoder
 import java.util.Base64
 
 private val ACCESS_TOKEN_KEY = StorageKey.string("auth.access_token")
 private val REFRESH_TOKEN_KEY = StorageKey.string("auth.refresh_token")
 private val EXPIRES_AT_KEY = StorageKey.long("auth.expires_at")
+private val DEVELOPMENT_HOSTS = setOf("localhost", "127.0.0.1")
 
 /**
  * Reads the `exp` claim (Unix seconds) of a JWT without verifying the signature.
@@ -64,14 +69,27 @@ internal fun decodeJwtExpiry(jwt: String): Long? =
  *   [AuthenticatedNetworkClient]. Redirects are never followed for an
  *   [OkHttpNetworkClient]; another implementation must not follow them either.
  * @param biometricAuthenticator Used by the biometric methods; `null` means unavailable.
+ *   It is a yes/no check inside the app, not protection for the stored token; see
+ *   [BiometricAuthenticator].
+ * @param timeProvider Token expiry is computed and checked against it.
  */
 class JWTAuthProvider(
+    private val timeProvider: TimeProvider,
     private val storage: StorageProvider,
     private val refreshConfig: TokenRefreshConfig? = null,
     refreshClient: NetworkClientProtocol? = null,
     private val biometricAuthenticator: BiometricAuthenticator? = null,
     private val logger: LoggerProtocol? = null,
 ) : AuthProvider {
+    /** Uses the system clock. */
+    constructor(
+        storage: StorageProvider,
+        refreshConfig: TokenRefreshConfig? = null,
+        refreshClient: NetworkClientProtocol? = null,
+        biometricAuthenticator: BiometricAuthenticator? = null,
+        logger: LoggerProtocol? = null,
+    ) : this(SystemTimeProvider(), storage, refreshConfig, refreshClient, biometricAuthenticator, logger)
+
     /** Stores the token with [SecureStorageProvider] and uses the system biometric prompt. */
     constructor(
         context: Context,
@@ -80,6 +98,23 @@ class JWTAuthProvider(
         biometricAuthenticator: BiometricAuthenticator? = AndroidBiometricAuthenticator(context),
         logger: LoggerProtocol? = null,
     ) : this(SecureStorageProvider(context), refreshConfig, refreshClient, biometricAuthenticator, logger)
+
+    /** Like the `Context` constructor, with a [timeProvider]. */
+    constructor(
+        timeProvider: TimeProvider,
+        context: Context,
+        refreshConfig: TokenRefreshConfig? = null,
+        refreshClient: NetworkClientProtocol? = null,
+        biometricAuthenticator: BiometricAuthenticator? = AndroidBiometricAuthenticator(context),
+        logger: LoggerProtocol? = null,
+    ) : this(
+        timeProvider,
+        SecureStorageProvider(context),
+        refreshConfig,
+        refreshClient,
+        biometricAuthenticator,
+        logger,
+    )
 
     private class Flight(
         val generation: Long,
@@ -100,7 +135,6 @@ class JWTAuthProvider(
     // All guarded by lock. generation counts authenticate() and signOut() calls.
     private var token: AuthToken? = null
     private var generation = 0L
-    private var signedOutAt = 0L
     private var flight: Flight? = null
     private var lastWrite: Job? = null
 
@@ -116,6 +150,8 @@ class JWTAuthProvider(
 
     internal fun currentToken(): AuthToken? = synchronized(lock) { token }
 
+    internal fun isExpired(value: AuthToken): Boolean = value.expiresAt?.let { it < timeProvider.now() } ?: false
+
     override fun authenticate(token: AuthToken) {
         synchronized(lock) {
             generation++
@@ -127,7 +163,6 @@ class JWTAuthProvider(
     override fun signOut() {
         synchronized(lock) {
             generation++
-            signedOutAt = generation
             apply(null, AuthState.Unauthenticated)
             delete()
         }
@@ -136,7 +171,13 @@ class JWTAuthProvider(
     /**
      * Exchanges the refresh token for a new access token. Concurrent calls share
      * one request. If [authenticate] is called meanwhile, the newer token is
-     * kept and returned.
+     * kept and returned. It returns only after the new token has been written to
+     * storage, and a rejected refresh throws only after the stored token has been
+     * removed. A failed write is logged and the token is still returned.
+     *
+     * A call made while a refresh is still writing or removing a token joins it and gets
+     * its result. If [authenticate] is called before the refresh ends, also after a
+     * [signOut] or while a rejected token is being removed, the newer token is returned.
      *
      * @throws AuthError
      */
@@ -144,10 +185,11 @@ class JWTAuthProvider(
         restore()
         val current =
             synchronized(lock) {
-                val refreshToken = token?.refreshToken
-                val config = refreshConfig
-                if (refreshToken == null || config == null) throw AuthError.RefreshNotConfigured()
+                // Joined first: a rejected refresh has already dropped the token while it is still running.
                 flight?.takeIf { it.generation == generation } ?: run {
+                    val refreshToken = token?.refreshToken
+                    val config = refreshConfig
+                    if (refreshToken == null || config == null) throw AuthError.RefreshNotConfigured()
                     val startedAt = generation
                     val result =
                         scope.async(start = CoroutineStart.LAZY) { perform(config, refreshToken, startedAt) }
@@ -211,32 +253,63 @@ class JWTAuthProvider(
             failure = e
         }
 
-        return synchronized(lock) {
-            if (flight?.generation == startedAt) flight = null
-            if (signedOutAt > startedAt) throw AuthError.RefreshCancelled()
-            val current = token ?: throw AuthError.RefreshCancelled()
-            if (generation != startedAt) return@synchronized current
-
-            if (refreshed != null) {
-                apply(refreshed, AuthState.Authenticated(refreshed))
-                persist(refreshed)
-                return@synchronized refreshed
+        try {
+            val rejected = synchronized(lock) { settle(refreshed, failure, startedAt) }
+            // Waited for outside the lock, so authenticate() and signOut() are not held up.
+            // It covers the write of a token signed in while this refresh was running.
+            awaitPendingWrites()
+            return synchronized(lock) {
+                // No token here means a sign-out, unless the server rejected the refresh.
+                token ?: throw rejected?.let { AuthError.RefreshRejected(it) } ?: AuthError.RefreshCancelled()
             }
-            val status = (failure as? NetworkError)?.statusCode
-            if (status == 400 || status == 401) {
-                apply(null, AuthState.Unauthenticated)
-                delete()
-                throw AuthError.RefreshRejected(status)
-            }
-            _state.value = if (current.isExpired) AuthState.Expired(current) else AuthState.Authenticated(current)
-            throw failure?.let { AuthError.RefreshFailed(it) } ?: AuthError.RefreshResponseInvalid()
+        } finally {
+            // Cleared only now, so callers arriving during the write share this refresh.
+            synchronized(lock) { if (flight?.generation == startedAt) flight = null }
         }
+    }
+
+    // Called with lock held. Applies the answer, queues the storage change and returns
+    // the status when the server rejected the refresh.
+    private fun settle(
+        refreshed: AuthToken?,
+        failure: Exception?,
+        startedAt: Long,
+    ): Int? {
+        // authenticate() or signOut() happened meanwhile; the answer no longer applies.
+        if (generation != startedAt) {
+            if (token == null) throw AuthError.RefreshCancelled()
+            return null
+        }
+        val current = token ?: throw AuthError.RefreshCancelled()
+
+        if (refreshed != null) {
+            apply(refreshed, AuthState.Authenticated(refreshed))
+            persist(refreshed)
+            return null
+        }
+        val status = (failure as? NetworkError)?.statusCode
+        if (status == 400 || status == 401) {
+            apply(null, AuthState.Unauthenticated)
+            delete()
+            return status
+        }
+        _state.value = if (isExpired(current)) AuthState.Expired(current) else AuthState.Authenticated(current)
+        throw failure?.let { AuthError.RefreshFailed(it) } ?: AuthError.RefreshResponseInvalid()
     }
 
     // A redirect could carry the refresh token to another host.
     private suspend fun sendRefresh(request: NetworkRequest): NetworkResponse {
+        if (isInsecure(request.url)) {
+            throw NetworkError(SyzygyErrorCode("insecure_url"), "A refresh token is sent over https only")
+        }
         val plain = client
         return if (plain is OkHttpNetworkClient) plain.executeWithoutRedirects(request) else plain.execute(request)
+    }
+
+    // Plain http is for a development server on this device only.
+    private fun isInsecure(url: String): Boolean {
+        val parsed = url.toHttpUrlOrNull() ?: return false
+        return !parsed.isHttps && parsed.host !in DEVELOPMENT_HOSTS
     }
 
     private fun refreshRequest(
@@ -277,7 +350,7 @@ class JWTAuthProvider(
                 else -> null
             }?.takeIf { it.isFinite() }
         val expiresAt =
-            expiresIn?.let { SyzygyTimestamp(System.currentTimeMillis() + (it * 1000).toLong()) }
+            expiresIn?.let { SyzygyTimestamp(timeProvider.now().millisecondsSinceEpoch + (it * 1000).toLong()) }
                 ?: decodeJwtExpiry(access)?.let { SyzygyTimestamp(it * 1000) }
         val refresh = (json["refresh_token"] as? String)?.takeIf { it.isNotEmpty() } ?: oldRefreshToken
         return AuthToken(access, refresh, expiresAt)
@@ -291,7 +364,8 @@ class JWTAuthProvider(
             val stored = AuthToken(access, refresh, expiresAt)
             synchronized(lock) {
                 if (generation == 0L) {
-                    apply(stored, if (stored.isExpired) AuthState.Expired(stored) else AuthState.Authenticated(stored))
+                    val expired = isExpired(stored)
+                    apply(stored, if (expired) AuthState.Expired(stored) else AuthState.Authenticated(stored))
                 }
             }
         } catch (e: CancellationException) {

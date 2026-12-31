@@ -33,7 +33,7 @@ interface DeviceProvider {
     /** The **app's** version name (e.g. `"2.3.1"`), or `"unknown"`. */
     val appVersion: String
 
-    /** `true` when `Build.FINGERPRINT` contains `"generic"`. */
+    /** `true` on the Android emulator, judged by its virtual hardware or an old generic system image. */
     val isEmulator: Boolean
 }
 
@@ -70,8 +70,17 @@ class AndroidDeviceProvider internal constructor(
         get() = runCatching { versionName() }.getOrNull() ?: "unknown"
 
     override val isEmulator: Boolean
-        get() = Build.FINGERPRINT?.contains("generic", ignoreCase = true) == true
+        get() = isEmulator(Build.HARDWARE, Build.FINGERPRINT)
 }
+
+/** The names of the emulator's virtual hardware: ranchu since Android 7, goldfish before. */
+private val EMULATOR_HARDWARE = setOf("ranchu", "goldfish")
+
+// The properties are null in local unit tests.
+internal fun isEmulator(
+    hardware: String?,
+    fingerprint: String?,
+): Boolean = hardware?.lowercase() in EMULATOR_HARDWARE || fingerprint?.contains("generic", ignoreCase = true) == true
 
 private fun versionNameOf(context: Context): () -> String? {
     val appContext = context.applicationContext ?: context

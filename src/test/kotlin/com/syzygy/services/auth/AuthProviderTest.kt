@@ -1,9 +1,13 @@
 package com.syzygy.services.auth
 
+import com.syzygy.services.support.ManualClock
 import com.syzygy.services.support.SpyLogger
 import com.syzygy.services.testing.InMemoryStorageProvider
 import com.syzygyhub.foundation.contracts.auth.AuthState
 import com.syzygyhub.foundation.contracts.auth.AuthToken
+import com.syzygyhub.foundation.contracts.network.NetworkClientProtocol
+import com.syzygyhub.foundation.contracts.network.NetworkRequest
+import com.syzygyhub.foundation.contracts.network.NetworkResponse
 import com.syzygyhub.foundation.contracts.storage.StorageKey
 import com.syzygyhub.foundation.contracts.storage.StorageProvider
 import com.syzygyhub.foundation.errors.SyzygyErrorCode
@@ -265,7 +269,8 @@ class AuthProviderTest {
     @Test
     fun `authenticate during refresh keeps the newer token`() =
         runBlocking<Unit> {
-            server.enqueue(MockResponse().setResponseCode(401).setBodyDelay(200, TimeUnit.MILLISECONDS))
+            // A body delay does nothing on a reply without a body.
+            server.enqueue(MockResponse().setResponseCode(401).setHeadersDelay(200, TimeUnit.MILLISECONDS))
             val auth = signedIn()
 
             val refresh = async(Dispatchers.Default) { auth.refresh() }
@@ -448,5 +453,240 @@ class AuthProviderTest {
             val failing = JWTAuthProvider(storage, biometricAuthenticator = broken)
             assertFalse(failing.canUseBiometric())
             assertFalse(failing.authenticateWithBiometric("why"))
+        }
+
+    /** Holds every write and delete until [gate] opens; [started] completes when one is waiting. */
+    private class GatedStorage(
+        private val backing: InMemoryStorageProvider = InMemoryStorageProvider(),
+    ) : StorageProvider by backing {
+        @Volatile
+        var gate = CompletableDeferred(Unit)
+
+        @Volatile
+        var started = CompletableDeferred<Unit>()
+
+        fun hold() {
+            gate = CompletableDeferred()
+            started = CompletableDeferred()
+        }
+
+        override suspend fun <T : Any> set(
+            value: T,
+            key: StorageKey<T>,
+        ) {
+            started.complete(Unit)
+            gate.await()
+            backing.set(value, key)
+        }
+
+        override suspend fun <T : Any> remove(key: StorageKey<T>) {
+            started.complete(Unit)
+            gate.await()
+            backing.remove(key)
+        }
+    }
+
+    private suspend fun gatedAuth(store: GatedStorage): JWTAuthProvider =
+        provider(store).also {
+            it.restore()
+            it.authenticate(AuthToken("a1", "r1", future()))
+            it.awaitPendingWrites()
+            store.hold()
+        }
+
+    @Test
+    fun `refresh returns only after the new token is stored`() =
+        runBlocking<Unit> {
+            server.enqueue(body("""{"access_token":"a2","refresh_token":"r2"}"""))
+            val store = GatedStorage()
+            val auth = gatedAuth(store)
+
+            val refresh = async(Dispatchers.Default) { auth.refresh() }
+            withTimeout(5_000) { store.started.await() }
+            // A caller arriving during the write shares the same refresh.
+            val late = async(Dispatchers.Default) { auth.refresh() }
+            delay(100)
+            assertFalse(refresh.isCompleted)
+            assertFalse(late.isCompleted)
+
+            store.gate.complete(Unit)
+
+            assertEquals("a2", withTimeout(5_000) { refresh.await() }.accessToken)
+            assertEquals("a2", late.await().accessToken)
+            assertEquals("a2", store.get(ACCESS))
+            assertEquals("r2", store.get(REFRESH))
+            assertEquals(1, server.requestCount)
+        }
+
+    @Test
+    fun `a rejected refresh throws only after the token is removed`() =
+        runBlocking<Unit> {
+            server.enqueue(MockResponse().setResponseCode(401))
+            val store = GatedStorage()
+            val auth = gatedAuth(store)
+
+            val refresh = async(Dispatchers.Default) { runCatching { auth.refresh() } }
+            withTimeout(5_000) { store.started.await() }
+            delay(100)
+            assertFalse(refresh.isCompleted)
+
+            store.gate.complete(Unit)
+
+            assertIs<AuthError.RefreshRejected>(withTimeout(5_000) { refresh.await() }.exceptionOrNull())
+            assertNull(store.get(ACCESS))
+            assertNull(store.get(REFRESH))
+            assertNull(store.get(EXPIRES))
+        }
+
+    @Test
+    fun `a sign in while a rejected token is removed returns the new token, to joined callers too`() =
+        runBlocking<Unit> {
+            server.enqueue(MockResponse().setResponseCode(401))
+            val store = GatedStorage()
+            val auth = gatedAuth(store)
+
+            val first = async(Dispatchers.Default) { auth.refresh() }
+            withTimeout(5_000) { store.started.await() }
+            // The old token is already gone here, yet this joins the running refresh.
+            val second = async(Dispatchers.Default) { auth.refresh() }
+            delay(100)
+            assertFalse(second.isCompleted)
+            auth.authenticate(AuthToken("b1", "rb", future()))
+            store.gate.complete(Unit)
+
+            assertEquals("b1", withTimeout(5_000) { first.await() }.accessToken)
+            assertEquals("b1", second.await().accessToken)
+            auth.awaitPendingWrites()
+            assertEquals("b1", store.get(ACCESS))
+            assertEquals(1, server.requestCount)
+        }
+
+    @Test
+    fun `a second refresh while a rejected token is removed is rejected as well`() =
+        runBlocking<Unit> {
+            server.enqueue(MockResponse().setResponseCode(401))
+            val store = GatedStorage()
+            val auth = gatedAuth(store)
+
+            val first = async(Dispatchers.Default) { runCatching { auth.refresh() } }
+            withTimeout(5_000) { store.started.await() }
+            val second = async(Dispatchers.Default) { runCatching { auth.refresh() } }
+            delay(100)
+            store.gate.complete(Unit)
+
+            assertIs<AuthError.RefreshRejected>(withTimeout(5_000) { first.await() }.exceptionOrNull())
+            assertIs<AuthError.RefreshRejected>(second.await().exceptionOrNull())
+            assertEquals(1, server.requestCount)
+        }
+
+    @Test
+    fun `sign out then sign in during a refresh returns the newer token`() =
+        runBlocking<Unit> {
+            server.enqueue(body("""{"access_token":"a2"}""").setBodyDelay(200, TimeUnit.MILLISECONDS))
+            val auth = signedIn()
+
+            val refresh = async(Dispatchers.Default) { auth.refresh() }
+            server.takeRequest()
+            auth.signOut()
+            auth.authenticate(AuthToken("b1", "rb", future()))
+
+            assertEquals("b1", withTimeout(5_000) { refresh.await() }.accessToken)
+            auth.awaitPendingWrites()
+            assertEquals("b1", storage.get(ACCESS))
+        }
+
+    @Test
+    fun `sign out during the write still wins`() =
+        runBlocking<Unit> {
+            server.enqueue(body("""{"access_token":"a2"}"""))
+            val store = GatedStorage()
+            val auth = gatedAuth(store)
+
+            val refresh = async(Dispatchers.Default) { runCatching { auth.refresh() } }
+            withTimeout(5_000) { store.started.await() }
+            auth.signOut()
+            store.gate.complete(Unit)
+
+            assertIs<AuthError.RefreshCancelled>(withTimeout(5_000) { refresh.await() }.exceptionOrNull())
+            auth.awaitPendingWrites()
+            assertIs<AuthState.Unauthenticated>(auth.state.value)
+            assertNull(store.get(ACCESS))
+            assertNull(store.get(REFRESH))
+        }
+
+    @Test
+    fun `a failed write after refresh is logged without values and the token is returned`() =
+        runBlocking<Unit> {
+            server.enqueue(body("""{"access_token":"secret-a2"}"""))
+            val failing =
+                object : StorageProvider by InMemoryStorageProvider() {
+                    override suspend fun <T : Any> set(
+                        value: T,
+                        key: StorageKey<T>,
+                    ): Unit = error("disk full $value")
+                }
+            val logger = SpyLogger()
+            val auth = JWTAuthProvider(failing, config(), logger = logger)
+            auth.restore()
+            auth.authenticate(AuthToken("a1", "r1", future()))
+
+            assertEquals("secret-a2", auth.refresh().accessToken)
+
+            assertTrue("Could not update the stored token" in logger.dump())
+            assertFalse("secret-a2" in logger.dump())
+        }
+
+    @Test
+    fun `expiry is computed and checked with the given clock`() =
+        runBlocking<Unit> {
+            server.enqueue(body("""{"access_token":"a2","expires_in":60}"""))
+            val clock = ManualClock()
+            val auth = JWTAuthProvider(clock, storage, config())
+            auth.restore()
+            // Long past by the system clock, still ahead of this one.
+            auth.authenticate(AuthToken("a1", "r1", SyzygyTimestamp(clock.millis + 1_000)))
+            auth.awaitPendingWrites()
+
+            val restored = JWTAuthProvider(clock, storage, config())
+            restored.restore()
+            assertIs<AuthState.Authenticated>(restored.state.value)
+            assertEquals(SyzygyTimestamp(clock.millis + 60_000), auth.refresh().expiresAt)
+
+            clock.millis += 120_000
+            val later = JWTAuthProvider(clock, storage, config())
+            later.restore()
+            assertIs<AuthState.Expired>(later.state.value)
+        }
+
+    @Test
+    fun `the refresh token is sent over https, or http to this device, only`() =
+        runBlocking<Unit> {
+            val sent = mutableListOf<String>()
+            val client =
+                object : NetworkClientProtocol {
+                    override suspend fun execute(request: NetworkRequest): NetworkResponse {
+                        sent += request.url
+                        return NetworkResponse(200, """{"access_token":"a2"}""".toByteArray(), emptyMap())
+                    }
+
+                    override fun dispose() = Unit
+                }
+
+            suspend fun refresh(endpoint: String): AuthToken {
+                val auth = JWTAuthProvider(InMemoryStorageProvider(), TokenRefreshConfig(endpoint), client)
+                auth.authenticate(AuthToken("a1", "r1"))
+                return auth.refresh()
+            }
+
+            val refused = listOf("http://api.example.com/t", "http://10.0.2.2/t", "http://localhost.evil.test/t")
+            refused.forEach { endpoint ->
+                val error = assertFailsWith<AuthError.RefreshFailed> { refresh(endpoint) }
+                assertEquals("insecure_url", error.code.rawValue)
+            }
+            assertTrue(sent.isEmpty())
+
+            val allowed = listOf("https://api.example.com/t", "http://localhost:8080/t", "http://127.0.0.1/t")
+            allowed.forEach { assertEquals("a2", refresh(it).accessToken) }
+            assertEquals(allowed, sent)
         }
 }

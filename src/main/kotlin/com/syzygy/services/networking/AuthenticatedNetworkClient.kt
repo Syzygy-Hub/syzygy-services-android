@@ -9,6 +9,7 @@ import com.syzygyhub.foundation.contracts.network.NetworkRequest
 import com.syzygyhub.foundation.contracts.network.NetworkResponse
 import com.syzygyhub.foundation.errors.SyzygyError
 import com.syzygyhub.foundation.errors.SyzygyErrorCode
+import com.syzygyhub.foundation.primitives.time.TimeProvider
 import kotlinx.coroutines.CancellationException
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -22,14 +23,29 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
  * before sending, and a 401 is answered by one refresh and one resend.
  *
  * [base] performs the request. It must drop `Authorization` when it follows a
- * redirect to another host, as [OkHttpNetworkClient] does, and its interceptors
+ * redirect to another host, as [OkHttpNetworkClient] does (it drops every sensitive
+ * header on a redirect to another origin), and its interceptors
  * must not move a request to another host. [base] is not disposed by this class.
+ *
+ * Whether a token has expired is judged by the [TimeProvider] given here, else by
+ * that of a [JWTAuthProvider], else by the system clock.
  */
 class AuthenticatedNetworkClient(
     private val base: NetworkClientProtocol,
     private val auth: AuthProvider,
     allowedHosts: Collection<String>,
 ) : NetworkClientProtocol {
+    /** Judges token expiry with [timeProvider]. */
+    constructor(
+        base: NetworkClientProtocol,
+        auth: AuthProvider,
+        allowedHosts: Collection<String>,
+        timeProvider: TimeProvider,
+    ) : this(base, auth, allowedHosts) {
+        this.timeProvider = timeProvider
+    }
+
+    private var timeProvider: TimeProvider? = null
     private val allowed = allowedHosts.map { it.trim().lowercase() }.toSet()
 
     @Volatile
@@ -49,7 +65,7 @@ class AuthenticatedNetworkClient(
         var token = currentToken()
         var refreshTried = false
         val refreshing = token == null && auth.state.value is AuthState.Refreshing
-        if (refreshing || token?.isExpired == true) {
+        if (refreshing || token?.let(::isExpired) == true) {
             refreshTried = true
             token = refreshOrNull() ?: currentToken()
         }
@@ -73,6 +89,15 @@ class AuthenticatedNetworkClient(
         val response = base.execute(request)
         if (!response.isSuccess) throw httpError(response.statusCode, response.headers, response.data)
         return response
+    }
+
+    private fun isExpired(token: AuthToken): Boolean {
+        val clock = timeProvider
+        return when {
+            clock != null -> token.expiresAt?.let { it < clock.now() } ?: false
+            auth is JWTAuthProvider -> auth.isExpired(token)
+            else -> token.isExpired
+        }
     }
 
     private fun currentToken(): AuthToken? =

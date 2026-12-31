@@ -82,7 +82,7 @@ class PushProviderTest {
 
             assertTrue(push.requestPermission())
             push.registerToken("t1")
-            assertEquals("t1", push.deviceToken)
+            assertEquals<String?>("t1", push.deviceToken)
             push.unregister()
 
             assertNull(push.deviceToken)
@@ -115,29 +115,35 @@ class PushProviderTest {
     fun `register and unregister before the restore finishes win`() =
         runBlocking<Unit> {
             val key = StorageKey.string("com.syzygy.push.deviceToken")
-            val backing = InMemoryStorageProvider()
-            backing.set("old", key)
             val gate = CompletableDeferred<Unit>()
-            val slow =
-                object : StorageProvider by backing {
+
+            // One store each: nothing orders the writes of two providers.
+            suspend fun slow(backing: StorageProvider): StorageProvider {
+                backing.set("old", key)
+                return object : StorageProvider by backing {
                     override suspend fun <T : Any> get(key: StorageKey<T>): T? {
                         val value = backing.get(key)
                         gate.await()
                         return value
                     }
                 }
-            val registered = DefaultPushProvider(storage = slow)
+            }
+            val registeredStore = InMemoryStorageProvider()
+            val unregisteredStore = InMemoryStorageProvider()
+            val registered = DefaultPushProvider(storage = slow(registeredStore))
             registered.registerToken("new")
-            val unregistered = DefaultPushProvider(storage = slow)
+            val unregistered = DefaultPushProvider(storage = slow(unregisteredStore))
             unregistered.unregister()
             gate.complete(Unit)
             registered.restore()
             unregistered.restore()
+            registered.awaitPendingWrites()
             unregistered.awaitPendingWrites()
 
             assertEquals("new", registered.deviceToken)
+            assertEquals("new", registeredStore.get(key))
             assertNull(unregistered.deviceToken)
-            assertNull(backing.get(key))
+            assertNull(unregisteredStore.get(key))
         }
 
     @Test

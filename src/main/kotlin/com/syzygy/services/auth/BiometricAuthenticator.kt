@@ -1,16 +1,21 @@
 package com.syzygy.services.auth
 
 import android.content.Context
-import android.content.pm.PackageManager
 import android.hardware.biometrics.BiometricManager
 import android.hardware.biometrics.BiometricPrompt
-import android.hardware.fingerprint.FingerprintManager
 import android.os.Build
 import android.os.CancellationSignal
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
 
-/** Biometric check used by [JWTAuthProvider]. */
+/**
+ * Biometric check used by [JWTAuthProvider].
+ *
+ * It is a yes/no check inside the app. It does not encrypt or bind the stored
+ * token, and a rooted or modified app can bypass it, so the server must verify
+ * anything sensitive. Which biometrics count is decided by the platform; Android
+ * accepts the weak class.
+ */
 interface BiometricAuthenticator {
     /** Whether biometric authentication can be used now. */
     fun isAvailable(): Boolean
@@ -20,7 +25,7 @@ interface BiometricAuthenticator {
 }
 
 /**
- * The system [BiometricPrompt]. Needs API 28; below that it reports unavailable.
+ * The system [BiometricPrompt]. Needs API 29, the minimum of this library.
  *
  * @param cancelLabel Text of the prompt's cancel button.
  */
@@ -30,35 +35,21 @@ class AndroidBiometricAuthenticator(
 ) : BiometricAuthenticator {
     private val context: Context = context.applicationContext ?: context
 
+    @Suppress("DEPRECATION")
     override fun isAvailable(): Boolean =
         runCatching {
-            when {
-                Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
-                    context.getSystemService(BiometricManager::class.java)
-                        ?.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_WEAK) ==
-                        BiometricManager.BIOMETRIC_SUCCESS
-                Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> availableOnApi29()
-                Build.VERSION.SDK_INT >= Build.VERSION_CODES.P -> availableOnApi28()
-                else -> false
-            }
+            val manager = context.getSystemService(BiometricManager::class.java) ?: return@runCatching false
+            val status =
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    manager.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_WEAK)
+                } else {
+                    manager.canAuthenticate()
+                }
+            status == BiometricManager.BIOMETRIC_SUCCESS
         }.getOrDefault(false)
 
-    @Suppress("DEPRECATION")
-    private fun availableOnApi29(): Boolean =
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-            context.getSystemService(BiometricManager::class.java)?.canAuthenticate() ==
-            BiometricManager.BIOMETRIC_SUCCESS
-
-    // API 28 has no BiometricManager; fingerprint is the only biometric it can report.
-    @Suppress("DEPRECATION")
-    private fun availableOnApi28(): Boolean {
-        if (!context.packageManager.hasSystemFeature(PackageManager.FEATURE_FINGERPRINT)) return false
-        val fingerprints = context.getSystemService(FingerprintManager::class.java) ?: return false
-        return fingerprints.isHardwareDetected && fingerprints.hasEnrolledFingerprints()
-    }
-
     override suspend fun authenticate(reason: String): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P || !isAvailable()) return false
+        if (!isAvailable()) return false
         return suspendCancellableCoroutine { continuation ->
             val signal = CancellationSignal()
             continuation.invokeOnCancellation { signal.cancel() }

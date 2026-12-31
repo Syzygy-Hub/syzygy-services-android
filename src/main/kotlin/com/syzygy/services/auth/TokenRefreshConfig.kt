@@ -12,7 +12,8 @@ enum class TokenRefreshEncoding {
 /**
  * Where and how [JWTAuthProvider] refreshes tokens.
  *
- * @param endpoint The token endpoint; use `https`.
+ * @param endpoint The token endpoint. It must be `https`, or `http` to `localhost` or `127.0.0.1` for
+ *   development. A refresh to any other `http` address fails and sends nothing.
  * @param clientId Sent as `client_id` when not `null`.
  * @param extraParameters Additional fields. They cannot replace `grant_type` or `refresh_token`.
  * @param encoding Body encoding, form by default.

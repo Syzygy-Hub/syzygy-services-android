@@ -48,6 +48,48 @@ class NetworkClientTest {
 
     private fun hanging() = MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
 
+    private fun redirectTo(target: String) = MockResponse().setResponseCode(302).addHeader("Location", target)
+
+    private val credentials =
+        mapOf("Authorization" to "a", "X-Api-Key" to "k", "Cookie" to "c=1", "X-Auth-Token" to "t", "X-Trace" to "1")
+
+    @Test
+    fun `a redirect to another origin drops every sensitive header, also when it comes back`() =
+        runBlocking<Unit> {
+            val other = MockWebServer()
+            other.start()
+            try {
+                server.enqueue(redirectTo(other.url("/there").toString()))
+                other.enqueue(redirectTo(url("/back")))
+                server.enqueue(MockResponse())
+
+                client.get(url(), credentials)
+
+                assertEquals("k", server.takeRequest().getHeader("X-Api-Key"))
+                listOf(other.takeRequest(), server.takeRequest()).forEach { hop ->
+                    listOf("Authorization", "X-Api-Key", "Cookie", "X-Auth-Token").forEach {
+                        assertEquals(null, hop.getHeader(it), "$it on ${hop.path}")
+                    }
+                    assertEquals("1", hop.getHeader("X-Trace"))
+                }
+            } finally {
+                other.shutdown()
+            }
+        }
+
+    @Test
+    fun `a redirect on the same origin keeps the headers`() =
+        runBlocking<Unit> {
+            server.enqueue(redirectTo("/there"))
+            server.enqueue(MockResponse())
+
+            client.get(url(), credentials)
+
+            server.takeRequest()
+            val hop = server.takeRequest()
+            credentials.forEach { (name, value) -> assertEquals(value, hop.getHeader(name), name) }
+        }
+
     @Test
     fun `successful GET returns the body and headers`() =
         runBlocking<Unit> {

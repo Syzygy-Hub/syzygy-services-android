@@ -158,4 +158,18 @@ class CrashReporterTest {
         val output = captured.joinToString()
         assertTrue(listOf("s1", "s2", "s3").none { it in output }, output)
     }
+
+    @Test
+    fun `stored breadcrumbs and custom keys are already redacted`() {
+        val reporter = ConsoleCrashReporter()
+        reporter.logger = {}
+        reporter.setCustomKey("api_key", "s1")
+        reporter.setCustomKey("page", "https://h.test/?token=s2")
+        reporter.leaveBreadcrumb("GET https://h.test/?otp=s3", mapOf("password" to "s4"))
+
+        assertEquals("<redacted>", reporter.getCustomKeys()["api_key"])
+        assertEquals("https://h.test/?token=<redacted>", reporter.getCustomKeys()["page"])
+        assertEquals("GET https://h.test/?otp=<redacted>", reporter.getBreadcrumbs()[0].message)
+        assertEquals("<redacted>", reporter.getBreadcrumbs()[0].metadata?.get("password"))
+    }
 }

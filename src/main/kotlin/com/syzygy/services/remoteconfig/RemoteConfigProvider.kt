@@ -8,6 +8,7 @@ import com.syzygyhub.foundation.contracts.network.NetworkMethod
 import com.syzygyhub.foundation.contracts.network.NetworkRequest
 import com.syzygyhub.foundation.errors.SyzygyError
 import com.syzygyhub.foundation.primitives.time.SyzygyTimestamp
+import com.syzygyhub.foundation.primitives.time.TimeProvider
 import kotlinx.coroutines.CancellationException
 
 /**
@@ -88,6 +89,23 @@ class NetworkRemoteConfigProvider(
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val logger: LoggerProtocol? = null,
 ) : RemoteConfigProvider {
+    /** Takes the time used for cache age and [lastFetchTime] from [timeProvider]. */
+    constructor(
+        timeProvider: TimeProvider,
+        networkClient: NetworkClientProtocol? = null,
+        configUrl: String = "",
+        defaults: Map<String, Any> = emptyMap(),
+        cacheTtlSeconds: Long = 3600L,
+        logger: LoggerProtocol? = null,
+    ) : this(
+        networkClient,
+        configUrl,
+        defaults,
+        cacheTtlSeconds,
+        { timeProvider.now().millisecondsSinceEpoch },
+        logger,
+    )
+
     // Replaced as a whole, so readers never see half of a fetch.
     @Volatile
     private var store: Map<String, Any> = defaults.toMap()
@@ -136,7 +154,7 @@ class NetworkRemoteConfigProvider(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            val reason = (e as? SyzygyError)?.message ?: e.javaClass.simpleName
+            val reason = RedactionPolicy.redactText((e as? SyzygyError)?.message ?: e.javaClass.simpleName)
             logger?.warning(
                 "RemoteConfigProvider: fetch failed — $reason",
                 mapOf("url" to safeUrl, "reason" to reason),

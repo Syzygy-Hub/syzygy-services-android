@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.5.7] - 2026-12-31
+
+### Added
+- `AndroidConnectivityProvider`, the Foundation `ConnectivityProvider`; the manifest adds `ACCESS_NETWORK_STATE`
+- More keys are redacted, such as `passwd`, `otp`, `private_key`, `signature`, `x-goog-api-key` and `card_number`; `key` and `sig` in URL parameters
+- `JWTAuthProvider`, `AuthenticatedNetworkClient`, `OkHttpNetworkClient`, `NetworkRemoteConfigProvider` and `ConsoleAnalyticsProvider` accept a Foundation `TimeProvider`
+- The limits of the biometric check are documented
+
+### Changed
+- Requires Foundation 3.5.7.
+- Built with Kotlin 2.4.21; apps on Kotlin 2.2 or later still compile
+- Minimum Android raised from API 26 to 29. Android 8 and 9 apps must stay on 3.5.0.
+- A redirect to another origin drops every header with a sensitive name, not only `Authorization`
+- A sign-in during a refresh returns the newer token, also after a sign-out or while a rejected token is being removed, and a second `refresh()` at that moment joins the running one
+- A token refresh to an `http` address fails with code `insecure_url` and sends nothing, except to `localhost` or `127.0.0.1`
+- `ConsoleCrashReporter` stores breadcrumbs and custom keys already redacted, so `getBreadcrumbs()` and `getCustomKeys()` return them redacted
+
+### Fixed
+- `refresh()` returns only after the new token is stored, and a rejected refresh only after the old one is removed
+- Redaction gives the same output on every platform: the whole URL fragment is hidden, a parameter name may also follow `;` or `?`, and URLs inside logged text, values, error messages, stack traces and breadcrumbs are redacted
+- A logged string that starts with a URL is first redacted as one URL, so the rest of a secret with a space or a quote in it is no longer logged
+- `AndroidDeviceProvider.isEmulator` recognises current emulators
+- Redacting a string that already holds `<redacted>` leaves it as it is and still redacts the rest of the URL
+
 ## [3.5.0] - 2026-12-25
 
 ### Added
@@ -129,7 +153,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CrashReporter interface and console crash logging stub
 - WebSocketProvider interface and OkHttp-style WebSocket stub
 
-[Unreleased]: https://github.com/Syzygy-Hub/syzygy-services-android/compare/3.0.0...HEAD
+[Unreleased]: https://github.com/Syzygy-Hub/syzygy-services-android/compare/3.5.7...HEAD
+[3.5.7]: https://github.com/Syzygy-Hub/syzygy-services-android/compare/3.5.0...3.5.7
+[3.5.0]: https://github.com/Syzygy-Hub/syzygy-services-android/compare/3.0.0...3.5.0
 [3.0.0]: https://github.com/Syzygy-Hub/syzygy-services-android/compare/1.2.0...3.0.0
 [1.2.0]: https://github.com/Syzygy-Hub/syzygy-services-android/compare/1.1.0...1.2.0
 [1.1.0]: https://github.com/Syzygy-Hub/syzygy-services-android/compare/1.0.0...1.1.0

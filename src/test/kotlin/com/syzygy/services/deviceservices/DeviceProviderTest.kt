@@ -7,6 +7,7 @@ import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class DeviceProviderTest {
@@ -38,6 +39,17 @@ class DeviceProviderTest {
     @Test
     fun `platform is android`() {
         assertEquals("android", provider().platform)
+    }
+
+    @Test
+    fun `current and old emulators are recognised, phones are not`() {
+        // Android 17 emulator, Android 6 emulator and an old generic image.
+        assertTrue(isEmulator("ranchu", "google/sdk_gphone64_arm64/emu64a:17/CE2A.260420.019/1:user/release-keys"))
+        assertTrue(isEmulator("goldfish", "Android/sdk_phone_x86/x86:6.0/MASTER/1:userdebug/test-keys"))
+        assertTrue(isEmulator("unknown", "generic/sdk/generic:4.4/KK/1:eng/test-keys"))
+
+        assertFalse(isEmulator("tokay", "google/tokay/tokay:16/BP2A.250605.031/1:user/release-keys"))
+        assertFalse(isEmulator(null, null))
     }
 
     @Test
