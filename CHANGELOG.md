@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The limits of the biometric check are documented
 
 ### Changed
+- Built with Kotlin 2.4.21; apps on Kotlin 2.2 or later still compile
 - Minimum Android raised from API 26 to 29. Android 8 and 9 apps must stay on 3.5.0.
 - A redirect to another origin drops every header with a sensitive name, not only `Authorization`
 - A sign-in during a refresh returns the newer token, also after a sign-out or while a rejected token is being removed, and a second `refresh()` at that moment joins the running one
